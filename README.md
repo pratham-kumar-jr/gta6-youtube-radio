@@ -20,9 +20,10 @@ YouTube Music app ──(ScreenCaptureKit)──> ytm-capture ──PCM──> f
   stations that skip, then play the same stream). To skip again, go back to !1 YT Music and press R1 + Right once more.
 - The stream never stops (silence when nothing plays), so GTA6-FM never drops it and moves to another station.
 
-> **Status: v0.1.0, not yet tested with the real app and a PS5.** Tested on a Mac against a mock of the app's API and a
-> mock GTA6-FM: approval, play/pause following, next/previous, song titles, a valid 48 kHz stereo MP3 stream and every
-> phone-remote button worked. Please open an issue with what you see.
+> **Status: works on a real PS5** (GTA VI 01.002.001, GTA6-FM v2.0, YouTube Music desktop 3.12.1, 2026-12-03): the
+> YouTube Music song plays as the Custom station through the TV, with the song name, pausing when you leave the car,
+> and next / previous song. On that console GTA6-FM needed a fix to make any sound at all (see
+> [Things to know](#things-to-know)). Please open an issue with what you see on yours.
 
 ## You need
 
@@ -106,7 +107,7 @@ LLVM_CONFIG=/opt/homebrew/opt/llvm@18/bin/llvm-config make SDK=$HOME/ps5-payload
   helper into ShellUI and its fallback doesn't reach the speakers. On our console the cause was that the freshly
   mapped memory in ShellUI was never touched, and the kernel write GTA6-FM uses can't write pages that don't exist
   yet; filling the region once with a ptrace write first fixed it. This is a change to GTA6-FM, so it is not in this
-  repo; it has been suggested to its author.
+  repo (GTA6-FM has no licence); the change is meant to go to its author.
 
 - Expect about half a second of delay; a skip takes a moment to be heard.
 - If the Mac's IP address changes, write `stations.txt` again (or reserve the address in your router).
