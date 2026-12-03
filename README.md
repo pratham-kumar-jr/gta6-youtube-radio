@@ -39,8 +39,8 @@ YouTube Music app ──(ScreenCaptureKit)──> ytm-capture ──PCM──> f
 
 1. Install the YouTube Music app and sign in. Turn on **Plugins → API Server** (port 26538).
 2. `brew install ffmpeg`
-3. Build the capture tool (needs Xcode Command Line Tools), or take `ytm-capture` from the
-   [release](../../releases):
+3. Build the capture tool (needs Xcode Command Line Tools), or on Apple silicon take `ytm-capture` from the
+   [release](../../releases) (unzip it here; if macOS blocks it, build it instead):
    ```sh
    swiftc -O -swift-version 5 ytm-capture.swift -o ytm-capture
    ```
