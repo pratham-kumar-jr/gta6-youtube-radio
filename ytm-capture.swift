@@ -148,7 +148,7 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
                 log("\(bundleID) is gone; waiting for it to start again")
             } catch {
                 log("error: \(error.localizedDescription)")
-                log("if this is a permission error: allow Screen & System Audio Recording for your terminal app, then restart it")
+                log("if this is a permission error: allow Screen & System Audio Recording for YT Radio (or your terminal app, if you run the script), then reopen it")
                 try? await Task.sleep(nanoseconds: 5_000_000_000)
             }
         }

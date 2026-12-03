@@ -19,6 +19,7 @@ import argparse
 import collections
 import json
 import os
+import shutil
 import socket
 import socketserver
 import subprocess
@@ -32,6 +33,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 BITRATE = 192                       # kbit/s
 BPS = BITRATE * 1000 // 8           # bytes per second of MP3
 METAINT = 16000                     # ICY: audio bytes between title blocks
+PORT = 8010                         # set from --port
 QUEUE_MAX = BPS * 2                 # per listener: at most 2 s waiting here (older data is dropped)
 BURST = BPS // 2                    # a new listener first gets the last 0.5 s, so it starts at once
 STALL_S = 2.0                       # a listener that keeps us dropping data for this long is "not listening"
@@ -240,7 +242,8 @@ class Radio:
         "paused ...": paused = on foot / tuned away); if it doesn't answer, falls back to whether it still reads
         the stream (slower: the PS5 can buffer many seconds)."""
         with self.lock:
-            ls = [l for l in self.listeners if l.alive]
+            # a player on this Mac (a test with curl or a browser) is not the PS5
+            ls = [l for l in self.listeners if l.alive and not l.addr[0].startswith("127.")]
         for l in ls:
             st = ps5_status(l.addr[0], self.ctl_port)
             if st is not None:
@@ -297,9 +300,13 @@ class Radio:
     # follow the car radio: play while listening, pause when not
     def follower(self):
         quiet_since = None
+        n = 0
+        now_listening = False
         while True:
             self.ytm.poll()
-            now_listening = self.listening()
+            if n % 2 == 0:                   # ask GTA6-FM every 2 s (it logs every "status" in its radio.log)
+                now_listening = self.listening()
+            n += 1
             if now_listening:
                 quiet_since = None
                 if not self.was_listening:
@@ -414,6 +421,7 @@ def make_handler(radio):
                                   for l in list(radio.listeners)],
                     "song": radio.ytm.title, "app_paused": radio.ytm.paused,
                     "mp3_bytes_in": radio.bytes_in, "follow": radio.follow,
+                    "ip": lan_ip(), "port": PORT,
                 }, indent=1).encode()
                 s.sendall(b"HTTP/1.0 200 OK\r\nContent-Type: application/json\r\n\r\n" + body)
                 return
@@ -483,14 +491,20 @@ class Server(socketserver.ThreadingMixIn, socketserver.TCPServer):
 
 
 # ---------------------------------------------------------------- audio pipeline
-def pipeline(radio, bundle_id):
-    cap_bin = os.path.join(HERE, "ytm-capture")
+def find_ffmpeg():
+    for c in (shutil.which("ffmpeg"), "/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"):
+        if c and os.access(c, os.X_OK):
+            return c
+    return "ffmpeg"
+
+
+def pipeline(radio, bundle_id, cap_bin, ffmpeg):
     if not os.path.exists(cap_bin):
         sys.exit("ytm-capture is missing: build it with  swiftc -O -swift-version 5 ytm-capture.swift -o ytm-capture")
     while True:
         cap = subprocess.Popen([cap_bin, bundle_id], stdout=subprocess.PIPE)
         enc = subprocess.Popen(
-            ["ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "s16le", "-ar", "48000", "-ac", "2", "-i", "pipe:0",
+            [ffmpeg, "-hide_banner", "-loglevel", "error", "-f", "s16le", "-ar", "48000", "-ac", "2", "-i", "pipe:0",
              "-c:a", "libmp3lame", "-b:a", f"{BITRATE}k", "-ar", "48000", "-f", "mp3", "-id3v2_version", "0",
              "-write_xing", "0", "-flush_packets", "1", "pipe:1"],
             stdin=cap.stdout, stdout=subprocess.PIPE)
@@ -523,7 +537,16 @@ def main():
     ap.add_argument("--no-follow", action="store_true", help="don't play/pause the app when the PS5 listens or stops")
     ap.add_argument("--ctl-port", type=int, default=9112, help="GTA6-FM's UDP control port on the PS5")
     ap.add_argument("--stations", action="store_true", help="print the YT Music lines for the PS5's stations.txt and exit")
+    ap.add_argument("--data-dir", default=HERE, help="folder for the app's access token (.ytm-token)")
+    ap.add_argument("--ffmpeg", default=None, help="path to ffmpeg (default: found on PATH or in Homebrew)")
+    ap.add_argument("--capture", default=os.path.join(HERE, "ytm-capture"), help="path to ytm-capture")
+    ap.add_argument("--own-group", action="store_true",
+                    help="run in its own process group (used by YT Radio.app, which stops the whole group)")
     a = ap.parse_args()
+    global PORT
+    PORT = a.port
+    if a.own_group:
+        os.setpgrp()
 
     if a.stations:
         ip = lan_ip()
@@ -534,7 +557,8 @@ def main():
               f"~ YT Music previous song=http://{ip}:{a.port}/prev")
         return
 
-    ytm = YTM(a.api, os.path.join(HERE, ".ytm-token"))
+    os.makedirs(a.data_dir, exist_ok=True)
+    ytm = YTM(a.api, os.path.join(a.data_dir, ".ytm-token"))
     radio = Radio(ytm, follow=not a.no_follow, ctl_port=a.ctl_port)
     srv = Server(("0.0.0.0", a.port), make_handler(radio))
     threading.Thread(target=srv.serve_forever, daemon=True).start()
@@ -547,7 +571,7 @@ def main():
     log(f"  !2 YT Music next song=http://{ip}:{a.port}/next")
     log(f"  ~ YT Music previous song=http://{ip}:{a.port}/prev")
     try:
-        pipeline(radio, a.app)
+        pipeline(radio, a.app, a.capture, a.ffmpeg or find_ffmpeg())
     except KeyboardInterrupt:
         log("stopped")
 

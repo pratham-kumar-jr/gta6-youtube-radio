@@ -54,16 +54,37 @@ YouTube Music app ──(ScreenCaptureKit)──> ytm-capture ──PCM──> f
 2. FTP `stations.txt` and [`ps5/radio.txt`](ps5/radio.txt) (`shuffle=0`, so YT Music is the first station) to
    `/data/gta6-fm/`.
 
+## YT Radio.app (no Terminal)
+
+`app/` builds **YT Radio.app**, a small Mac app that runs the radio for you: a window, a Dock icon and a menu bar
+icon with the song, whether the PS5 is listening, ⏮ ⏯ ⏭, the phone remote, "Copy PS5 station lines", Open at login
+and the log.
+
+```sh
+sh app/build_app.sh                         # needs Xcode Command Line Tools; builds app/YT Radio.app
+cp -R "app/YT Radio.app" /Applications/
+```
+
+- It starts the radio when it opens and stops it when you quit it (⌘Q). Closing the window keeps it running.
+- First run: allow **YT Radio** in System Settings → Privacy & Security → **Screen & System Audio Recording**, then
+  quit and reopen it. The app is ad-hoc signed, so macOS asks again after every rebuild.
+- It still needs Homebrew `python3` and `ffmpeg`. Log: `~/Library/Logs/YT Radio.log`; the app's access token is kept
+  in `~/Library/Application Support/YT Radio/`.
+- The Mac can stay muted: the capture takes YouTube Music's own sound, so muting the Mac doesn't silence the stream.
+  Keep the volume slider inside YouTube Music at full; that one does change the stream.
+
 ## Every time
 
 1. Mac: open YouTube Music and pick a playlist or mix (it can be paused).
-2. Mac: `python3 ytm_radio.py`. Leave it running. It prints the phone remote address.
+2. Mac: open **YT Radio** (or run `python3 ytm_radio.py` and leave it running). The phone remote address is shown in
+   the app (or printed by the script).
 3. PS5: start GTA VI, send `gta6fm.elf` to the ELF loader. Get in a car → radio wheel → **Custom**.
 4. Phone: open `http://<mac-ip>:8010/`. Status as JSON: `http://<mac-ip>:8010/status`.
 
-Options: `--port 8010`, `--api http://127.0.0.1:26538`, `--app <bundle id>` (capture another app, e.g.
+Script options: `--port 8010`, `--api http://127.0.0.1:26538`, `--app <bundle id>` (capture another app, e.g.
 `com.spotify.client`; song titles and skipping only work with YouTube Music), `--no-follow` (don't play/pause the app
-for the PS5), `--ctl-port 9112`, `--stations`.
+for the PS5), `--ctl-port 9112`, `--stations`, `--data-dir` (where the token is kept),
+`--ffmpeg` / `--capture` (paths), `--own-group` (used by the app).
 
 ## GTA6-FM
 
@@ -79,6 +100,13 @@ LLVM_CONFIG=/opt/homebrew/opt/llvm@18/bin/llvm-config make SDK=$HOME/ps5-payload
 ```
 
 ## Things to know
+
+- **No sound from GTA6-FM at all, on every station?** Look in `/data/gta6-fm/radio.log` on the PS5 (FTP). If it says
+  `copyin stub failed` / `ShellUI injection failed (-3), falling back to local audio`, GTA6-FM couldn't put its audio
+  helper into ShellUI and its fallback doesn't reach the speakers. On our console the cause was that the freshly
+  mapped memory in ShellUI was never touched, and the kernel write GTA6-FM uses can't write pages that don't exist
+  yet; filling the region once with a ptrace write first fixed it. This is a change to GTA6-FM, so it is not in this
+  repo; it has been suggested to its author.
 
 - Expect about half a second of delay; a skip takes a moment to be heard.
 - If the Mac's IP address changes, write `stations.txt` again (or reserve the address in your router).
