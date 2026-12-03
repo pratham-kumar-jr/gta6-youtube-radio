@@ -1,21 +1,28 @@
-// ytm-capture: records the sound of ONE Mac app (default: the YouTube Music desktop app) with ScreenCaptureKit
-// and writes it to stdout as raw PCM: 48 kHz, 16-bit, stereo, interleaved (s16le).
+// ytm-capture: records the sound of ONE Mac app (default: the YouTube Music desktop app) and writes it to stdout as
+// raw PCM: 48 kHz, 16-bit, stereo, interleaved (s16le).
+//
+// Default (macOS 26+): a Core Audio process tap on the app's bundle id that is MUTED: the app is recorded but not
+// heard on the Mac, and every other app plays normally. With --sck, or if the tap can't be made, ScreenCaptureKit is
+// used instead (the app is then also heard on the Mac).
 //
 // The output never stops: when the app is silent, paused, not running or between songs, it writes silence at the
 // same steady rate, so the MP3 encoder and the PS5 always get data (GTA6-FM drops a stream after 10 s without data).
 //
 //   swiftc -O -swift-version 5 ytm-capture.swift -o ytm-capture
-//   ./ytm-capture [bundle-id]        default bundle id: com.github.th-ch.youtube-music
+//   ./ytm-capture [--sck] [bundle-id]        default bundle id: com.github.th-ch.youtube-music
 //
-// Needs Screen Recording permission for the app that runs it (System Settings > Privacy & Security >
-// Screen & System Audio Recording). Messages go to stderr.
+// Needs permission for the app that runs it (System Settings > Privacy & Security > Screen & System Audio
+// Recording; the tap asks for "System Audio Recording Only"). Messages go to stderr.
 import AVFoundation
+import CoreAudio
 import CoreMedia
 import Foundation
 import ScreenCaptureKit
 
 let RATE = 48000
-let bundleID = CommandLine.arguments.count > 1 ? CommandLine.arguments[1] : "com.github.th-ch.youtube-music"
+let args = CommandLine.arguments.dropFirst()
+let forceSCK = args.contains("--sck")
+let bundleID = args.first(where: { !$0.hasPrefix("--") }) ?? "com.github.th-ch.youtube-music"
 
 func log(_ s: String) { FileHandle.standardError.write(("[ytm-capture] " + s + "\n").data(using: .utf8)!) }
 
@@ -155,7 +162,119 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 }
 
+// ---------------- Core Audio process tap (muted) ----------------
+final class Tap {
+    var tapID = AudioObjectID(kAudioObjectUnknown)
+    var aggID = AudioObjectID(kAudioObjectUnknown)
+    var procID: AudioDeviceIOProcID?
+    var srcRate = 48000.0
+    var pos = 0.0                                   // resampler position in source frames
+    var last: (Float, Float) = (0, 0)
+
+    static func cfString(_ obj: AudioObjectID, _ sel: AudioObjectPropertySelector) -> String? {
+        var a = AudioObjectPropertyAddress(mSelector: sel, mScope: kAudioObjectPropertyScopeGlobal,
+                                           mElement: kAudioObjectPropertyElementMain)
+        var v: Unmanaged<CFString>?
+        var sz = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        guard AudioObjectGetPropertyData(obj, &a, 0, nil, &sz, &v) == noErr, let s = v else { return nil }
+        return s.takeRetainedValue() as String
+    }
+
+    func start() -> Bool {
+        let desc = CATapDescription(stereoMixdownOfProcesses: [])
+        desc.bundleIDs = [bundleID, bundleID + ".helper"]   // Electron plays sound from its helper process
+        desc.isProcessRestoreEnabled = true                 // keep tapping when the app quits and opens again
+        desc.muteBehavior = .muted                          // recorded, not played on the Mac
+        desc.isPrivate = true
+        desc.name = "YT Radio"
+        var err = AudioHardwareCreateProcessTap(desc, &tapID)
+        guard err == noErr else { log("process tap: create failed (\(err))"); return false }
+
+        var fa = AudioObjectPropertyAddress(mSelector: kAudioTapPropertyFormat, mScope: kAudioObjectPropertyScopeGlobal,
+                                            mElement: kAudioObjectPropertyElementMain)
+        var asbd = AudioStreamBasicDescription()
+        var sz = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
+        if AudioObjectGetPropertyData(tapID, &fa, 0, nil, &sz, &asbd) == noErr, asbd.mSampleRate > 0 {
+            srcRate = asbd.mSampleRate
+        }
+        let isFloat = asbd.mFormatFlags & kAudioFormatFlagIsFloat != 0
+        guard isFloat, asbd.mBitsPerChannel == 32 else {
+            log("process tap: unexpected format \(asbd)"); stop(); return false
+        }
+
+        var da = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+                                            mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+        var outDev = AudioObjectID(kAudioObjectUnknown)
+        sz = UInt32(MemoryLayout<AudioObjectID>.size)
+        AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &da, 0, nil, &sz, &outDev)
+        guard let outUID = Tap.cfString(outDev, kAudioDevicePropertyDeviceUID) else {
+            log("process tap: no output device"); stop(); return false
+        }
+        let agg: [String: Any] = [
+            kAudioAggregateDeviceNameKey: "YT Radio tap",
+            kAudioAggregateDeviceUIDKey: UUID().uuidString,
+            kAudioAggregateDeviceMainSubDeviceKey: outUID,
+            kAudioAggregateDeviceIsPrivateKey: true,
+            kAudioAggregateDeviceIsStackedKey: false,
+            kAudioAggregateDeviceTapAutoStartKey: true,
+            kAudioAggregateDeviceSubDeviceListKey: [[kAudioSubDeviceUIDKey: outUID]],
+            kAudioAggregateDeviceTapListKey: [[kAudioSubTapDriftCompensationKey: true,
+                                               kAudioSubTapUIDKey: desc.uuid.uuidString]],
+        ]
+        err = AudioHardwareCreateAggregateDevice(agg as CFDictionary, &aggID)
+        guard err == noErr else { log("process tap: aggregate device failed (\(err))"); stop(); return false }
+
+        let ch = Int(max(1, asbd.mChannelsPerFrame))
+        let ratio = srcRate / Double(RATE)
+        err = AudioDeviceCreateIOProcIDWithBlock(&procID, aggID, DispatchQueue(label: "ytm-capture.tap")) {
+            [self] _, inData, _, _, _ in
+            let abl = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: inData))
+            guard abl.count > 0, let p0 = abl[0].mData else { return }
+            let planar = abl.count > 1
+            let frames = Int(abl[0].mDataByteSize) / (4 * (planar ? 1 : ch))
+            if frames <= 0 { return }
+            let l = p0.assumingMemoryBound(to: Float.self)
+            let r = planar ? abl[1].mData!.assumingMemoryBound(to: Float.self) : l
+            func at(_ i: Int) -> (Float, Float) {
+                if i < 0 { return last }
+                return planar ? (l[i], r[i]) : (l[i * ch], l[i * ch + (ch > 1 ? 1 : 0)])
+            }
+            func s16(_ v: Float) -> Int16 { Int16(max(-32768, min(32767, (v * 32767).rounded()))) }
+            var out = [Int16]()
+            out.reserveCapacity(Int(Double(frames) / ratio + 2) * 2)
+            while pos < Double(frames - 1) || (pos < Double(frames) && ratio == 1) {
+                let i = Int(pos.rounded(.down)), f = Float(pos - Double(i))
+                let a = at(i), b = i + 1 < frames ? at(i + 1) : a
+                out.append(s16(a.0 + (b.0 - a.0) * f)); out.append(s16(a.1 + (b.1 - a.1) * f))
+                pos += ratio
+            }
+            pos -= Double(frames)
+            last = at(frames - 1)
+            ring.push(out)
+        }
+        guard err == noErr, let pid = procID else { log("process tap: IO proc failed (\(err))"); stop(); return false }
+        err = AudioDeviceStart(aggID, pid)
+        guard err == noErr else { log("process tap: start failed (\(err))"); stop(); return false }
+        log("capturing \(bundleID) with a muted process tap (\(Int(srcRate)) Hz -> 48 kHz): silent on this Mac, "
+            + "other apps play normally")
+        return true
+    }
+
+    func stop() {
+        if let p = procID { AudioDeviceStop(aggID, p); AudioDeviceDestroyIOProcID(aggID, p); procID = nil }
+        if aggID != kAudioObjectUnknown { AudioHardwareDestroyAggregateDevice(aggID); aggID = AudioObjectID(kAudioObjectUnknown) }
+        if tapID != kAudioObjectUnknown { AudioHardwareDestroyProcessTap(tapID); tapID = AudioObjectID(kAudioObjectUnknown) }
+    }
+}
+
+let tap = Tap()
+for s in [SIGTERM, SIGINT, SIGHUP] {             // remove the tap on exit, so the app is heard on the Mac again
+    signal(s) { _ in tap.stop(); exit(0) }
+}
 let cap = Capture()
 log("waiting for \(bundleID) (silence until it plays)")
-Task { await cap.run() }
+if forceSCK || !tap.start() {
+    if !forceSCK { log("falling back to ScreenCaptureKit (the app will also be heard on this Mac)") }
+    Task { await cap.run() }
+}
 dispatchMain()

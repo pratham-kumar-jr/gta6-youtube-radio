@@ -26,6 +26,8 @@ cat > "$APP/Contents/Info.plist" <<'EOF'
   <key>CFBundleVersion</key><string>2</string>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>NSAppTransportSecurity</key><dict><key>NSAllowsLocalNetworking</key><true/></dict>
+  <key>NSAudioCaptureUsageDescription</key>
+  <string>YT Radio records only the YouTube Music app's sound to send it to your PS5, and keeps it silent on this Mac.</string>
   <key>NSLocalNetworkUsageDescription</key>
   <string>YT Radio streams YouTube Music to GTA6-FM on your PS5 and serves the phone remote on your home network.</string>
 </dict>

@@ -40,7 +40,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         buildMainMenu()
         buildWindow()
         showWindow()
-        checkCapturePermission(ask: true)
+        checkCapturePermission(ask: false)
         start()
         Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in self?.poll() }
     }
@@ -307,13 +307,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         setIcon(connected: !listeners.isEmpty, running: true)
     }
 
-    /// Screen & System Audio Recording: ytm-capture runs under this app, so the app asks for it itself
-    /// (the prompt then names "YT Radio"). Returns true when allowed.
+    /// ytm-capture records with a muted Core Audio process tap: macOS asks "YT Radio would like to record audio"
+    /// by itself (System Audio Recording Only). Screen Recording is only needed for the ScreenCaptureKit fallback,
+    /// so it is not asked for at start. Returns true when Screen Recording is allowed.
     @discardableResult
     private func checkCapturePermission(ask: Bool) -> Bool {
         if CGPreflightScreenCaptureAccess() { return true }
         if ask { CGRequestScreenCaptureAccess() }
-        showProblem("Allow YT Radio in System Settings → Privacy & Security → Screen & System Audio Recording, then quit and reopen YT Radio.")
         return false
     }
 

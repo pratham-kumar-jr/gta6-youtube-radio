@@ -7,7 +7,7 @@ network, and [GTA6-FM](https://github.com/mastersword64/GTA6-FM) plays that stre
 radio wheel, with the song name in the wheel. You control it from your phone or with the controller.
 
 ```
-YouTube Music app ──(ScreenCaptureKit)──> ytm-capture ──PCM──> ffmpeg ──MP3 192k──> ytm_radio.py :8010 ──Wi-Fi──> GTA6-FM (PS5)
+YouTube Music app ──(muted process tap)──> ytm-capture ──PCM──> ffmpeg ──MP3 192k──> ytm_radio.py :8010 ──Wi-Fi──> GTA6-FM (PS5)
         ^                                                                                  │
         └────────── API Server plugin: play / pause / next / previous / song title ────────┘
 ```
@@ -38,7 +38,8 @@ YouTube Music app ──(ScreenCaptureKit)──> ytm-capture ──PCM──> f
 
 **Mac**
 
-1. Install the YouTube Music app and sign in. Turn on **Plugins → API Server** (port 26538).
+1. Install the YouTube Music app and sign in. Turn on **Plugins → API Server** (port 26538). To keep ads off the
+   radio, also turn on **Plugins → Do Not Track** (the ad blocker; "In player" mode).
 2. `brew install ffmpeg`
 3. Build the capture tool (needs Xcode Command Line Tools), or on Apple silicon take `ytm-capture` from the
    [release](../../releases) (unzip it here; if macOS blocks it, build it instead):
@@ -47,6 +48,7 @@ YouTube Music app ──(ScreenCaptureKit)──> ytm-capture ──PCM──> f
    ```
 4. First run: `python3 ytm_radio.py`. The app asks to allow **ytm-radio**: click Allow (the token is kept in
    `.ytm-token`). macOS asks for **Screen & System Audio Recording** for your terminal: allow it, restart the terminal.
+   On macOS 26 and later it asks to **record audio** instead (System Audio Recording Only).
 
 **PS5**
 
@@ -67,12 +69,18 @@ cp -R "app/YT Radio.app" /Applications/
 ```
 
 - It starts the radio when it opens and stops it when you quit it (⌘Q). Closing the window keeps it running.
-- First run: allow **YT Radio** in System Settings → Privacy & Security → **Screen & System Audio Recording**, then
-  quit and reopen it. The app is ad-hoc signed, so macOS asks again after every rebuild.
+- First run: macOS asks whether **YT Radio** may record audio: click Allow. (Or turn it on in System Settings →
+  Privacy & Security → **Screen & System Audio Recording** → System Audio Recording Only, then reopen YT Radio.)
+  The app is ad-hoc signed, so macOS asks again after every rebuild.
 - It still needs Homebrew `python3` and `ffmpeg`. Log: `~/Library/Logs/YT Radio.log`; the app's access token is kept
   in `~/Library/Application Support/YT Radio/`.
-- The Mac can stay muted: the capture takes YouTube Music's own sound, so muting the Mac doesn't silence the stream.
-  Keep the volume slider inside YouTube Music at full; that one does change the stream.
+- **YouTube Music is silent on the Mac while the radio runs; every other app plays normally.** On macOS 26+
+  `ytm-capture` records YouTube Music with a Core Audio process tap set to *muted* (by bundle id, so it keeps working
+  when YouTube Music restarts). Quit YT Radio and YouTube Music is heard on the Mac again. On older macOS, or if the
+  tap can't be made, it falls back to ScreenCaptureKit, which also plays it on the Mac (`--sck` forces that).
+- If the recording ever gives only silence while YouTube Music plays (10 s), it is restarted, the other way.
+- Keep the volume slider inside YouTube Music at full: it changes the stream.
+- `/cover.png` serves the current song's cover (256×256 PNG), for a "now playing" notification on the PS5.
 
 ## Every time
 

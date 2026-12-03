@@ -34,6 +34,26 @@ BITRATE = 192                       # kbit/s
 BPS = BITRATE * 1000 // 8           # bytes per second of MP3
 METAINT = 16000                     # ICY: audio bytes between title blocks
 PORT = 8010                         # set from --port
+FFMPEG = "ffmpeg"                   # set in main()
+_cover = {"url": None, "png": b""}
+_cover_lock = threading.Lock()
+
+
+def cover_png(url):
+    """The song's cover as a 256x256 PNG (for GTA6-FM's PS5 notification), cached for the current song."""
+    with _cover_lock:
+        if url and url != _cover["url"]:
+            try:
+                img = urllib.request.urlopen(url, timeout=6).read()
+                r = subprocess.run([FFMPEG, "-hide_banner", "-loglevel", "error", "-i", "pipe:0", "-vf",
+                                    "scale=256:256:force_original_aspect_ratio=increase,crop=256:256",
+                                    "-frames:v", "1", "-f", "image2pipe", "-c:v", "png", "pipe:1"],
+                                   input=img, capture_output=True, timeout=10)
+                if r.returncode == 0 and r.stdout:
+                    _cover["url"], _cover["png"] = url, r.stdout
+            except Exception as e:
+                log(f"cover: {e}")
+        return _cover["png"] if url == _cover["url"] else b""
 QUEUE_MAX = BPS * 2                 # per listener: at most 2 s waiting here (older data is dropped)
 BURST = BPS // 2                    # a new listener first gets the last 0.5 s, so it starts at once
 STALL_S = 2.0                       # a listener that keeps us dropping data for this long is "not listening"
@@ -442,6 +462,14 @@ def make_handler(radio):
                 }).encode()
                 s.sendall(b"HTTP/1.0 200 OK\r\nContent-Type: application/json\r\nCache-Control: no-cache\r\n\r\n" + body)
                 return
+            if path == "/cover.png":
+                png = cover_png((radio.ytm.song or {}).get("imageSrc") or "")
+                if not png:
+                    s.sendall(b"HTTP/1.0 404 Not Found\r\n\r\n")
+                    return
+                s.sendall(b"HTTP/1.0 200 OK\r\nContent-Type: image/png\r\nCache-Control: no-cache\r\n"
+                          + f"Content-Length: {len(png)}\r\n\r\n".encode() + png)
+                return
             if path == "/api/cmd":
                 q = dict(p.partition("=")[::2] for p in (parts[1].split("?", 1) + [""])[1].split("&") if p)
                 c, y, out = q.get("c", ""), radio.ytm, {"ok": True}
@@ -501,19 +529,57 @@ def find_ffmpeg():
 def pipeline(radio, bundle_id, cap_bin, ffmpeg):
     if not os.path.exists(cap_bin):
         sys.exit("ytm-capture is missing: build it with  swiftc -O -swift-version 5 ytm-capture.swift -o ytm-capture")
+    import array
+    sck = False                     # False: muted Core Audio tap (silent on the Mac); True: ScreenCaptureKit
     while True:
-        cap = subprocess.Popen([cap_bin, bundle_id], stdout=subprocess.PIPE)
+        cap = subprocess.Popen([cap_bin] + (["--sck"] if sck else []) + [bundle_id], stdout=subprocess.PIPE)
+        stuck = []
         enc = subprocess.Popen(
             [ffmpeg, "-hide_banner", "-loglevel", "error", "-f", "s16le", "-ar", "48000", "-ac", "2", "-i", "pipe:0",
              "-c:a", "libmp3lame", "-b:a", f"{BITRATE}k", "-ar", "48000", "-f", "mp3", "-id3v2_version", "0",
              "-write_xing", "0", "-flush_packets", "1", "pipe:1"],
-            stdin=cap.stdout, stdout=subprocess.PIPE)
-        cap.stdout.close()
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+
+        def pump(cap=cap, enc=enc):
+            # PCM goes through here so a capture stuck on silence can be noticed: if YouTube Music says it is
+            # playing but nothing but silence comes for 10 s, the capture is restarted (it attached to an app
+            # that was still starting, or to one that quit).
+            silent_since = None
+            while True:
+                b = cap.stdout.read(19200)                      # 0.1 s
+                if not b:
+                    break
+                try:
+                    enc.stdin.write(b)
+                except OSError:
+                    break
+                a = array.array("h", b[: len(b) // 2 * 2])
+                loud = len(a) and (max(a) > 64 or min(a) < -64)
+                playing = radio.ytm.paused is False
+                if loud or not playing:
+                    silent_since = None
+                elif silent_since is None:
+                    silent_since = time.time()
+                elif time.time() - silent_since > 10:
+                    log("capture is silent while YouTube Music plays: restarting the capture")
+                    stuck.append(1)
+                    cap.kill()
+                    break
+            try:
+                enc.stdin.close()
+            except OSError:
+                pass
+
+        threading.Thread(target=pump, daemon=True).start()
         while True:
             b = enc.stdout.read1(4096) if hasattr(enc.stdout, "read1") else enc.stdout.read(4096)
             if not b:
                 break
             radio.feed(b)
+        if stuck:                   # silent: try the other way of recording next time
+            sck = not sck
+            log("next capture: " + ("ScreenCaptureKit (YouTube Music is heard on the Mac too)" if sck
+                                     else "muted process tap"))
         log("audio pipeline ended; restarting in 2 s")
         for p in (cap, enc):
             p.kill()
@@ -543,8 +609,9 @@ def main():
     ap.add_argument("--own-group", action="store_true",
                     help="run in its own process group (used by YT Radio.app, which stops the whole group)")
     a = ap.parse_args()
-    global PORT
+    global PORT, FFMPEG
     PORT = a.port
+    FFMPEG = a.ffmpeg or find_ffmpeg()
     if a.own_group:
         os.setpgrp()
 
@@ -571,7 +638,7 @@ def main():
     log(f"  !2 YT Music next song=http://{ip}:{a.port}/next")
     log(f"  ~ YT Music previous song=http://{ip}:{a.port}/prev")
     try:
-        pipeline(radio, a.app, a.capture, a.ffmpeg or find_ffmpeg())
+        pipeline(radio, a.app, a.capture, FFMPEG)
     except KeyboardInterrupt:
         log("stopped")
 
