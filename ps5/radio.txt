@@ -1,0 +1,3 @@
+mode=car
+shuffle=0
+volume=35

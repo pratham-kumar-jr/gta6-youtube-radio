@@ -1,0 +1,101 @@
+# gta6-youtube-radio
+
+**YouTube Music on the GTA VI car radio**, on a jailbroken PS5.
+
+The YouTube Music desktop app plays on your Mac. `ytm_radio.py` turns its sound into an MP3 radio stream on your home
+network, and [GTA6-FM](https://github.com/mastersword64/GTA6-FM) plays that stream as the **Custom** station in GTA VI's
+radio wheel, with the song name in the wheel. You control it from your phone or with the controller.
+
+```
+YouTube Music app ──(ScreenCaptureKit)──> ytm-capture ──PCM──> ffmpeg ──MP3 192k──> ytm_radio.py :8010 ──Wi-Fi──> GTA6-FM (PS5)
+        ^                                                                                  │
+        └────────── API Server plugin: play / pause / next / previous / song title ────────┘
+```
+
+- **Follows the car radio:** YouTube Music plays while GTA6-FM is playing the YT Music station and pauses when GTA6-FM
+  pauses (you get out of the car, or tune to another station). The script asks GTA6-FM over UDP 9112.
+- **Phone remote:** open `http://<mac-ip>:8010/` on your phone, then Add to Home Screen. Cover, song, progress,
+  previous / play-pause / next, Like, song volume, and for the car: station ◀ ▶ and radio volume.
+- **Controller:** on **!1 YT Music**, **R1 + D-pad Right** = next song, **R1 + D-pad Left** = previous song (two extra
+  stations that skip, then play the same stream). To skip again, go back to !1 YT Music and press R1 + Right once more.
+- The stream never stops (silence when nothing plays), so GTA6-FM never drops it and moves to another station.
+
+> **Status: v0.1.0, not yet tested with the real app and a PS5.** Tested on a Mac against a mock of the app's API and a
+> mock GTA6-FM: approval, play/pause following, next/previous, song titles, a valid 48 kHz stereo MP3 stream and every
+> phone-remote button worked. Please open an issue with what you see.
+
+## You need
+
+- A Mac (Apple silicon or Intel, macOS 13+) on the same network as the PS5, with
+  [Homebrew](https://brew.sh) `ffmpeg` and Python 3 (no extra packages).
+- The **YouTube Music desktop app**: [pear-devs/pear-desktop](https://github.com/pear-devs/pear-desktop/releases)
+  (formerly th-ch/youtube-music), unofficial.
+- A jailbroken PS5 with an ELF loader on port 9021, and GTA VI 01.002.001 or 01.002.002.
+- [GTA6-FM](https://github.com/mastersword64/GTA6-FM) (`gta6fm.elf`), see [below](#gta6-fm).
+
+## Setup (once)
+
+**Mac**
+
+1. Install the YouTube Music app and sign in. Turn on **Plugins → API Server** (port 26538).
+2. `brew install ffmpeg`
+3. Build the capture tool (needs Xcode Command Line Tools), or take `ytm-capture` from the
+   [release](../../releases):
+   ```sh
+   swiftc -O -swift-version 5 ytm-capture.swift -o ytm-capture
+   ```
+4. First run: `python3 ytm_radio.py`. The app asks to allow **ytm-radio**: click Allow (the token is kept in
+   `.ytm-token`). macOS asks for **Screen & System Audio Recording** for your terminal: allow it, restart the terminal.
+
+**PS5**
+
+1. `python3 ytm_radio.py --stations > stations.txt` writes the YT Music lines with your Mac's address. Add other
+   stations below them if you like (HTTP MP3 streams only).
+2. FTP `stations.txt` and [`ps5/radio.txt`](ps5/radio.txt) (`shuffle=0`, so YT Music is the first station) to
+   `/data/gta6-fm/`.
+
+## Every time
+
+1. Mac: open YouTube Music and pick a playlist or mix (it can be paused).
+2. Mac: `python3 ytm_radio.py`. Leave it running. It prints the phone remote address.
+3. PS5: start GTA VI, send `gta6fm.elf` to the ELF loader. Get in a car → radio wheel → **Custom**.
+4. Phone: open `http://<mac-ip>:8010/`. Status as JSON: `http://<mac-ip>:8010/status`.
+
+Options: `--port 8010`, `--api http://127.0.0.1:26538`, `--app <bundle id>` (capture another app, e.g.
+`com.spotify.client`; song titles and skipping only work with YouTube Music), `--no-follow` (don't play/pause the app
+for the PS5), `--ctl-port 9112`, `--stations`.
+
+## GTA6-FM
+
+This repo doesn't include GTA6-FM (it has no license). Get it from
+[mastersword64/GTA6-FM](https://github.com/mastersword64/GTA6-FM): its releases have `gta6fm.elf`, or build it on a Mac:
+
+```sh
+brew install llvm@18
+curl -LO https://github.com/ps5-payload-dev/sdk/releases/download/v0.50/ps5-payload-sdk.zip
+unzip -q ps5-payload-sdk.zip -d ~
+git clone https://github.com/mastersword64/GTA6-FM && cd GTA6-FM
+LLVM_CONFIG=/opt/homebrew/opt/llvm@18/bin/llvm-config make SDK=$HOME/ps5-payload-sdk
+```
+
+## Things to know
+
+- Expect about half a second of delay; a skip takes a moment to be heard.
+- If the Mac's IP address changes, write `stations.txt` again (or reserve the address in your router).
+- GTA6-FM plays through the TV via ShellUI, not the game's mixer, so the sound may not reach headphones plugged into
+  the controller ([VI-Patch #142](https://github.com/ZiZc3/VI-Patch/issues/142)).
+- Anyone on your Wi-Fi can open the phone remote and the stream.
+- For your own listening: it relays your own playback live and saves nothing.
+
+## Credits
+
+- [mastersword64/GTA6-FM](https://github.com/mastersword64/GTA6-FM): the Custom station and HTTP radio player on the PS5
+- [ZiZc3/VI-Patch](https://github.com/ZiZc3/VI-Patch): the GTA VI radio research GTA6-FM is built on
+- [pear-devs/pear-desktop](https://github.com/pear-devs/pear-desktop): the YouTube Music desktop app and its API Server
+- [ps5-payload-dev/sdk](https://github.com/ps5-payload-dev/sdk), [FFmpeg](https://ffmpeg.org/) / LAME
+
+Not affiliated with Google, YouTube, Rockstar Games or Sony.
+
+## License
+
+[MIT](LICENSE)

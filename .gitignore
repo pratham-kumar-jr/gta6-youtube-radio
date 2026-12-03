@@ -1,0 +1,5 @@
+.ytm-token
+ytm-capture
+*.elf
+__pycache__/
+.DS_Store
