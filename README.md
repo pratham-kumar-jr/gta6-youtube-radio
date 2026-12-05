@@ -25,6 +25,21 @@ YouTube Music app ──(muted process tap)──> ytm-capture ──PCM──> 
 > and next / previous song. On that console GTA6-FM needed a fix to make any sound at all (see
 > [Things to know](#things-to-know)). Please open an issue with what you see on yours.
 
+---
+
+## Repo layout
+
+The repo has two things in it, on different branches:
+
+| Branch | What it is |
+|---|---|
+| `main` | The Mac path: `ytm_radio.py` records the YouTube Music **app** and streams MP3 to GTA6-FM. Everything above describes this. |
+| `fuse-gta6fm` | **The fused build**: `payload/` contains GTA6-FM's game integration and its ShellUI speaker service, so `ytradio.elf` is a single payload that talks to YouTube directly, writes PCM straight to the speaker and patches GTA VI itself. No GTA6-FM, no MP3, no HTTP. Not yet run on hardware — see its `payload/README.md`. |
+
+The two branches differ only inside `payload/`. An earlier branch (`payload-ps5-standalone`) held the same
+payload in its two-process form, handing MP3 to a separately installed `gta6fm.elf` over
+`http://127.0.0.1:8010`; the fused branch contains all of its history, and it has been deleted.
+
 ## You need
 
 - A Mac (Apple silicon or Intel, macOS 13+) on the same network as the PS5, with
