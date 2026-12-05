@@ -101,7 +101,9 @@ $(OBJ)/tp/yyjson.o: $(YYJSON)/src/yyjson.c
 $(OBJ)/tp/qrcodegen.o: $(QRGEN)/qrcodegen.c
 	@mkdir -p $(dir $@)
 	@$(CC) $(CFLAGS) -c $< -o $@
-$(OBJ)/app/%.o: src/%.c $(wildcard src/*.h) $(GEN)/remote_html.h $(GEN)/icon0_png.h $(if $(filter ps5,$(TARGET)),$(GEN)/tile_elf.h)
+# src/caves_gen.h is generated (see the rule above), so it is listed explicitly: $(wildcard
+# src/*.h) is expanded when the Makefile is read, when a clean tree has no such file yet.
+$(OBJ)/app/%.o: src/%.c $(wildcard src/*.h) src/caves_gen.h $(GEN)/remote_html.h $(GEN)/icon0_png.h $(if $(filter ps5,$(TARGET)),$(GEN)/tile_elf.h)
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) $(APP_CFLAGS) -c $< -o $@
 
