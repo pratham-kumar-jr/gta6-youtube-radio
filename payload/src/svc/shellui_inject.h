@@ -19,5 +19,4 @@ struct sui_ring {
 };
 
 int sui_inject(pid_t *shellui_pid_out, intptr_t *ring_addr_out,
-               intptr_t *overlay_addr_out,
                void (*log)(const char *, ...));

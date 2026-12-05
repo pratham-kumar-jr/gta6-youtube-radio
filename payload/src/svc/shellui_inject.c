@@ -23,8 +23,6 @@
 #include <ps5/nid.h>
 
 #include "shellui_inject.h"
-#include "shellui_overlay.h"
-#include <elf.h>
 
 #define PTRACE_AUTHID 0x4800000000010003ULL
 #define PAGE_SZ       0x4000
@@ -70,12 +68,6 @@ static int pt_continue(pid_t pid) {
     if (pt_raw(PT_CONTINUE, pid, (caddr_t)1, 0)) return -1;
     return 0;
 }
-static int pt_step(pid_t pid) {
-    if (pt_raw(PT_STEP, pid, (caddr_t)1, 0)) return -1;
-    int st = 0;
-    if (waitpid(pid, &st, 0) < 0) return -1;
-    return 0;
-}
 static int pt_copyin(pid_t pid, const void *buf, intptr_t addr, size_t len) {
     struct ptrace_io_desc iod = {
         .piod_op   = PIOD_WRITE_D,
@@ -89,61 +81,6 @@ static int pt_copyin(pid_t pid, const void *buf, intptr_t addr, size_t len) {
 // private stack for remote calls: skip red zone, 16-byte aligned entry-8
 static uintptr_t pt_entry_rsp(uintptr_t interrupted_rsp) {
     return (interrupted_rsp & ~(uintptr_t)0xf) - (uintptr_t)0x108;
-}
-
-// ---------------------------------------------------------------------------
-// pt_syscall: execute a syscall in the remote process via single-stepping
-// through the target's own `syscall ; ret` gadget.
-// ---------------------------------------------------------------------------
-static intptr_t g_syscall_gadget; // set once after resolving __error
-
-static long pt_syscall(pid_t pid, int sysno,
-                       uint64_t a1, uint64_t a2, uint64_t a3,
-                       uint64_t a4, uint64_t a5, uint64_t a6) {
-    struct reg bak, jmp;
-    struct fpreg fbak;
-    int have_fp;
-
-    if (pt_getregs(pid, &bak)) { L("pt_syscall: getregs failed"); return -1; }
-    have_fp = (pt_getfpregs(pid, &fbak) == 0);
-
-    L("pt_syscall: sysno=%d interrupted rip=%#lx rsp=%#lx",
-      sysno, (unsigned long)bak.r_rip, (unsigned long)bak.r_rsp);
-
-    memcpy(&jmp, &bak, sizeof jmp);
-    jmp.r_rip = g_syscall_gadget;
-    jmp.r_rax = sysno;
-    uintptr_t entry = pt_entry_rsp((uintptr_t)bak.r_rsp);
-    jmp.r_rsp = entry;
-    jmp.r_rdi = a1;
-    jmp.r_rsi = a2;
-    jmp.r_rdx = a3;
-    jmp.r_r10 = a4;
-    jmp.r_r8  = a5;
-    jmp.r_r9  = a6;
-
-    if (pt_setregs(pid, &jmp)) { L("pt_syscall: setregs failed"); return -1; }
-
-    int steps = 0;
-    while ((uintptr_t)jmp.r_rsp <= entry) {
-        if (steps > 10) {
-            L("pt_syscall: stuck after %d steps, rip=%#lx rsp=%#lx",
-              steps, (unsigned long)jmp.r_rip, (unsigned long)jmp.r_rsp);
-            pt_setregs(pid, &bak);
-            if (have_fp) pt_setfpregs(pid, &fbak);
-            return -1;
-        }
-        L("pt_syscall: step %d, rip=%#lx rsp=%#lx",
-          steps, (unsigned long)jmp.r_rip, (unsigned long)jmp.r_rsp);
-        if (pt_step(pid)) { L("pt_syscall: step failed at step %d", steps); return -1; }
-        if (pt_getregs(pid, &jmp)) { L("pt_syscall: getregs after step failed"); return -1; }
-        steps++;
-    }
-
-    L("pt_syscall: done in %d steps, rax=%#lx", steps, (unsigned long)jmp.r_rax);
-    if (have_fp) pt_setfpregs(pid, &fbak);
-    pt_setregs(pid, &bak);
-    return (long)jmp.r_rax;
 }
 
 // ---------------------------------------------------------------------------
@@ -604,252 +541,6 @@ static void patch_stub(uint8_t *code, size_t sz) {
     #undef PATCH
 }
 
-// ---------------------------------------------------------------------------
-// Minimal ELF loader for injecting a PIE into the remote process.
-// Ported from ps5-new-overlay (GPL-3, John Törnblom / kus).
-// ---------------------------------------------------------------------------
-#define ROUND_PG(x) (((x) + (PAGE_SZ - 1)) & ~(size_t)(PAGE_SZ - 1))
-#define TRUNC_PG(x) ((x) & ~(size_t)(PAGE_SZ - 1))
-#define PFLAGS(x) ((((x)&PF_R)?PROT_READ:0)|(((x)&PF_W)?PROT_WRITE:0)|(((x)&PF_X)?PROT_EXEC:0))
-
-static intptr_t elfldr_load(pid_t pid, uint8_t *elf, intptr_t fn_mmap,
-                            const uint32_t *extra_handles, int nextra) {
-    Elf64_Ehdr *ehdr = (Elf64_Ehdr *)elf;
-    if (ehdr->e_ident[0]!=0x7f||ehdr->e_ident[1]!='E'||ehdr->e_ident[2]!='L'||ehdr->e_ident[3]!='F') {
-        L("elfldr: bad ELF magic"); return 0;
-    }
-    Elf64_Phdr *phdr = (Elf64_Phdr *)(elf + ehdr->e_phoff);
-    Elf64_Shdr *shdr = (Elf64_Shdr *)(elf + ehdr->e_shoff);
-
-    size_t min_va = (size_t)-1, max_va = 0;
-    for (int i = 0; i < ehdr->e_phnum; i++) {
-        if (phdr[i].p_type != PT_LOAD) continue;
-        if (phdr[i].p_vaddr < min_va) min_va = phdr[i].p_vaddr;
-        if (max_va < phdr[i].p_vaddr + phdr[i].p_memsz) max_va = phdr[i].p_vaddr + phdr[i].p_memsz;
-    }
-    min_va = TRUNC_PG(min_va);
-    max_va = ROUND_PG(max_va);
-    size_t base_size = max_va - min_va;
-
-    /* mmap in target */
-    long r = pt_call(pid, fn_mmap, 0, (uint64_t)base_size,
-                     PROT_READ|PROT_WRITE, MAP_ANONYMOUS|MAP_PRIVATE, (uint64_t)-1, 0);
-    intptr_t base_addr = (intptr_t)r;
-    if (base_addr <= 0 || base_addr == (intptr_t)MAP_FAILED) {
-        L("elfldr: mmap(%zu) failed", base_size); return 0;
-    }
-    L("elfldr: base=%#lx size=%zu", (unsigned long)base_addr, base_size);
-
-    /* build mirror locally */
-    uint8_t *mirror = calloc(1, base_size);
-    if (!mirror) return 0;
-
-    /* copy PT_LOAD segments */
-    for (int i = 0; i < ehdr->e_phnum; i++) {
-        if (phdr[i].p_type != PT_LOAD || !phdr[i].p_filesz) continue;
-        memcpy(mirror + phdr[i].p_vaddr, elf + phdr[i].p_offset, phdr[i].p_filesz);
-    }
-
-    /* apply relocations */
-    int error = 0;
-    for (int i = 0; i < ehdr->e_shnum && !error; i++) {
-        if (shdr[i].sh_type != SHT_RELA) continue;
-        Elf64_Shdr *symsh = &shdr[shdr[i].sh_link];
-        Elf64_Sym  *syms  = (Elf64_Sym *)(elf + symsh->sh_offset);
-        const char *strs  = (const char *)(elf + shdr[symsh->sh_link].sh_offset);
-        Elf64_Rela *rela  = (Elf64_Rela *)(elf + shdr[i].sh_offset);
-        int nrel = (int)(shdr[i].sh_size / sizeof(Elf64_Rela));
-        for (int j = 0; j < nrel && !error; j++) {
-            uint32_t type = (uint32_t)(rela[j].r_info & 0xffffffff);
-            uint32_t sym  = (uint32_t)(rela[j].r_info >> 32);
-            intptr_t *loc = (intptr_t *)(mirror + rela[j].r_offset);
-            if (type == R_X86_64_RELATIVE) {
-                *loc = base_addr + rela[j].r_addend;
-            } else if (type == R_X86_64_GLOB_DAT || type == R_X86_64_JMP_SLOT || type == R_X86_64_64) {
-                intptr_t val = 0;
-                if (syms[sym].st_shndx != SHN_UNDEF) {
-                    val = base_addr + syms[sym].st_value;
-                } else {
-                    const char *name = strs + syms[sym].st_name;
-                    char nid[12];
-                    nid_encode(name, nid);
-                    val = kernel_dynlib_resolve(pid, 0x1, nid);
-                    if (!val) val = kernel_dynlib_resolve(pid, 0x2001, nid);
-                    for (int k = 0; k < nextra && !val; k++)
-                        val = kernel_dynlib_resolve(pid, extra_handles[k], nid);
-                    if (!val && (ELF64_ST_BIND(syms[sym].st_info) != STB_WEAK)) {
-                        L("elfldr: unresolved symbol '%s'", name);
-                        error = 1;
-                    }
-                }
-                if (type == R_X86_64_64) *loc = val + rela[j].r_addend;
-                else *loc = val;
-            }
-        }
-    }
-
-    /* copy to target */
-    if (!error) {
-        if (kernel_proc_copyin(pid, mirror, base_addr, base_size) != 0) {
-            L("elfldr: copyin failed"); error = 1;
-        }
-    }
-
-    /* set protection */
-    if (!error) {
-        for (int i = 0; i < ehdr->e_phnum; i++) {
-            if (phdr[i].p_type != PT_LOAD || !phdr[i].p_memsz) continue;
-            int prot = PFLAGS(phdr[i].p_flags);
-            if (phdr[i].p_flags & PF_X)
-                kernel_mprotect(pid, base_addr + phdr[i].p_vaddr, ROUND_PG(phdr[i].p_memsz), prot);
-        }
-    }
-
-    free(mirror);
-    if (error) return 0;
-    L("elfldr: entry at %#lx", (unsigned long)(base_addr + ehdr->e_entry));
-    return base_addr + ehdr->e_entry;
-}
-
-// ---------------------------------------------------------------------------
-// Resolve a Mono symbol in target by NID from libmonosgen-2.0.sprx
-// ---------------------------------------------------------------------------
-static intptr_t resolve_mono(pid_t pid, uint32_t mono_handle, const char *name) {
-    char nid[12];
-    nid_encode(name, nid);
-    return kernel_dynlib_resolve(pid, mono_handle, nid);
-}
-
-// ---------------------------------------------------------------------------
-// Inject the overlay ELF and start its thread
-// ---------------------------------------------------------------------------
-static intptr_t inject_overlay(pid_t pid, uint8_t *elf_data, intptr_t fn_mmap,
-                               intptr_t fn_pthread_create, intptr_t fn_usleep) {
-    /* resolve library handles FIRST so the ELF loader can link against them */
-    uint32_t mono_h = 0;
-    if (kernel_dynlib_handle(pid, "libmonosgen-2.0.sprx", &mono_h) || !mono_h) {
-        L("overlay: libmonosgen not found"); return 0;
-    }
-    L("overlay: mono handle %#x", mono_h);
-
-    uint32_t libc_h = 0;
-    kernel_dynlib_handle(pid, "libSceLibcInternal.sprx", &libc_h);
-    L("overlay: libc handle %#x", libc_h);
-
-    uint32_t extra_h[4];
-    int nextra = 0;
-    extra_h[nextra++] = mono_h;
-    if (libc_h) extra_h[nextra++] = libc_h;
-
-    intptr_t entry = elfldr_load(pid, elf_data, fn_mmap, extra_h, nextra);
-    if (!entry) { L("overlay: ELF load failed"); return 0; }
-
-    struct overlay_args oa;
-    memset(&oa, 0, sizeof oa);
-    oa.usleep_fn              = (uint64_t)fn_usleep;
-    oa.pthread_create_fn      = (uint64_t)fn_pthread_create;
-
-    /* resolve sceKernelMprotect for JIT page patching */
-    uint32_t ksys_h = 0;
-    if (kernel_dynlib_handle(pid, "libkernel_sys.sprx", &ksys_h) != 0 || !ksys_h)
-        kernel_dynlib_handle(pid, "libkernel.sprx", &ksys_h);
-    if (ksys_h) {
-        char nid[12];
-        oa.mprotect_fn = (uint64_t)kernel_dynlib_resolve(pid, ksys_h, nid_encode("sceKernelMprotect", nid));
-        L("overlay: sceKernelMprotect = %#lx", (unsigned long)oa.mprotect_fn);
-    }
-
-    oa.mono_get_root_domain   = (uint64_t)resolve_mono(pid, mono_h, "mono_get_root_domain");
-    oa.mono_thread_attach     = (uint64_t)resolve_mono(pid, mono_h, "mono_thread_attach");
-    oa.mono_domain_assembly_open = (uint64_t)resolve_mono(pid, mono_h, "mono_domain_assembly_open");
-    oa.mono_assembly_get_image= (uint64_t)resolve_mono(pid, mono_h, "mono_assembly_get_image");
-    oa.mono_class_from_name   = (uint64_t)resolve_mono(pid, mono_h, "mono_class_from_name");
-    oa.mono_class_get_method_from_name = (uint64_t)resolve_mono(pid, mono_h, "mono_class_get_method_from_name");
-    oa.mono_class_get_property_from_name = (uint64_t)resolve_mono(pid, mono_h, "mono_class_get_property_from_name");
-    oa.mono_property_get_get_method = (uint64_t)resolve_mono(pid, mono_h, "mono_property_get_get_method");
-    oa.mono_property_get_set_method = (uint64_t)resolve_mono(pid, mono_h, "mono_property_get_set_method");
-    oa.mono_compile_method    = (uint64_t)resolve_mono(pid, mono_h, "mono_compile_method");
-    oa.mono_runtime_invoke    = (uint64_t)resolve_mono(pid, mono_h, "mono_runtime_invoke");
-    oa.mono_runtime_object_init = (uint64_t)resolve_mono(pid, mono_h, "mono_runtime_object_init");
-    oa.mono_object_new        = (uint64_t)resolve_mono(pid, mono_h, "mono_object_new");
-    oa.mono_string_new        = (uint64_t)resolve_mono(pid, mono_h, "mono_string_new");
-
-    if (!oa.mono_get_root_domain || !oa.mono_thread_attach || !oa.mono_class_from_name) {
-        L("overlay: missing Mono symbols (root=%lx attach=%lx cfn=%lx)",
-          (unsigned long)oa.mono_get_root_domain, (unsigned long)oa.mono_thread_attach,
-          (unsigned long)oa.mono_class_from_name);
-        return 0;
-    }
-    L("overlay: Mono symbols resolved");
-
-    /* allocate overlay_args in target */
-    long args_ret = pt_call(pid, fn_mmap, 0, (uint64_t)PAGE_SZ,
-                            PROT_READ|PROT_WRITE, MAP_ANONYMOUS|MAP_PRIVATE,
-                            (uint64_t)-1, 0);
-    intptr_t args_addr = (intptr_t)args_ret;
-    if (args_addr <= 0 || args_addr == (intptr_t)MAP_FAILED) {
-        L("overlay: mmap args failed"); return 0;
-    }
-    /* Patch CheckRunningOnMainThread while ShellUI is ptrace-stopped.
-       Uses args page as scratch for strings passed to Mono via pt_call. */
-    {
-        intptr_t str_addr = args_addr + 512;
-        long dom = pt_call(pid, (intptr_t)oa.mono_get_root_domain, 0,0,0,0,0,0);
-        if (dom) {
-            const char core_dll[] = "Sce.PlayStation.Core.dll";
-            kernel_proc_copyin(pid, core_dll, str_addr, sizeof core_dll);
-            long asm_h = pt_call(pid, (intptr_t)oa.mono_domain_assembly_open,
-                                 (uint64_t)dom, (uint64_t)str_addr, 0,0,0,0);
-            if (asm_h) {
-                long img = pt_call(pid, (intptr_t)oa.mono_assembly_get_image,
-                                   (uint64_t)asm_h, 0,0,0,0,0);
-                if (img) {
-                    const char ns[] = "Sce.PlayStation.Core.Runtime";
-                    const char cn[] = "Diagnostics";
-                    kernel_proc_copyin(pid, ns, str_addr + 64, sizeof ns);
-                    kernel_proc_copyin(pid, cn, str_addr + 128, sizeof cn);
-                    long cls = pt_call(pid, (intptr_t)oa.mono_class_from_name,
-                                       (uint64_t)img, (uint64_t)(str_addr+64),
-                                       (uint64_t)(str_addr+128), 0,0,0);
-                    if (cls) {
-                        const char mn[] = "CheckRunningOnMainThread";
-                        kernel_proc_copyin(pid, mn, str_addr + 192, sizeof mn);
-                        long meth = pt_call(pid, (intptr_t)oa.mono_class_get_method_from_name,
-                                            (uint64_t)cls, (uint64_t)(str_addr+192), 0, 0,0,0);
-                        if (meth) {
-                            long native = pt_call(pid, (intptr_t)oa.mono_compile_method,
-                                                  (uint64_t)meth, 0,0,0,0,0);
-                            if (native) {
-                                uint8_t ret = 0xC3;
-                                kernel_mprotect(pid, native & ~0xFFFLL, 0x1000, 7);
-                                kernel_proc_copyin(pid, &ret, (intptr_t)native, 1);
-                                kernel_mprotect(pid, native & ~0xFFFLL, 0x1000, 5);
-                                L("overlay: patched CheckRunningOnMainThread at %#lx",
-                                  (unsigned long)native);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        if (!dom) L("overlay: main-thread patch skipped (no domain)");
-    }
-
-    kernel_proc_copyin(pid, &oa, args_addr, sizeof oa);
-
-    /* create thread */
-    intptr_t tid_addr = args_addr + (intptr_t)sizeof(oa);
-    uint64_t tid_zero = 0;
-    kernel_proc_copyin(pid, &tid_zero, tid_addr, 8);
-
-    L("overlay: pthread_create(entry=%#lx, args=%#lx)", (unsigned long)entry, (unsigned long)args_addr);
-    long cr = pt_call(pid, fn_pthread_create,
-                      (uint64_t)tid_addr, 0, (uint64_t)entry, (uint64_t)args_addr, 0, 0);
-    if (cr != 0) { L("overlay: pthread_create returned %ld", cr); return 0; }
-    L("overlay: thread created in SceShellUI");
-
-    return args_addr;
-}
 
 // ---------------------------------------------------------------------------
 // copyin helper: try kernel_proc_copyin, fall back to ptrace PT_IO
@@ -868,7 +559,6 @@ static int copyin_fallback(pid_t pid, const void *buf, intptr_t addr, size_t len
 // sui_inject
 // ---------------------------------------------------------------------------
 int sui_inject(pid_t *shellui_pid_out, intptr_t *ring_addr_out,
-               intptr_t *overlay_addr_out,
                void (*log)(const char *, ...)) {
     g_log = log;
 
@@ -897,12 +587,6 @@ int sui_inject(pid_t *shellui_pid_out, intptr_t *ring_addr_out,
 
     // 4. Resolve symbols
     {
-        // syscall gadget: __error + 0xa
-        intptr_t err_addr = resolve_any(sui, "__error");
-        if (!err_addr) { L("can't resolve __error"); goto detach; }
-        g_syscall_gadget = err_addr + 0xa;
-        L("syscall gadget at %#lx", (unsigned long)g_syscall_gadget);
-
         intptr_t fn_pthread_create = resolve_any(sui, "pthread_create");
         if (!fn_pthread_create) { L("can't resolve pthread_create"); goto detach; }
         L("pthread_create at %#lx", (unsigned long)fn_pthread_create);
@@ -1056,31 +740,9 @@ int sui_inject(pid_t *shellui_pid_out, intptr_t *ring_addr_out,
         }
         L("audio thread created in SceShellUI");
 
-        // 11. Inject overlay ELF (optional — non-fatal if it fails)
-        intptr_t ov_addr = 0;
-#if !defined(NO_OVERLAY)
-        {
-            extern unsigned char _overlay_elf[];
-            extern unsigned int  _overlay_elf_len;
-            if (_overlay_elf_len > 0) {
-                ov_addr = inject_overlay(sui, _overlay_elf, fn_mmap,
-                                         fn_pthread_create, fn_usleep);
-                if (ov_addr)
-                    L("overlay injected, args at %#lx", (unsigned long)ov_addr);
-                else
-                    L("overlay injection failed (non-fatal)");
-            } else {
-                L("no overlay ELF embedded, skipping");
-            }
-        }
-#else
-        L("overlay disabled (NO_OVERLAY)");
-#endif
-
         // Success
         if (shellui_pid_out) *shellui_pid_out = sui;
         if (ring_addr_out) *ring_addr_out = mem + (intptr_t)ring_off;
-        if (overlay_addr_out) *overlay_addr_out = ov_addr;
         result = (int)sui;
     }
 

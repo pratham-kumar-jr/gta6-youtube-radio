@@ -81,7 +81,6 @@ static volatile pid_t g_game_pid;
 static int      g_sui_mode;        // 1 = ShellUI injection active
 static pid_t    g_sui_pid;         // SceShellUI PID
 static intptr_t g_sui_ring_addr;   // ring buffer address in ShellUI
-static intptr_t g_sui_overlay_addr;
 static volatile int g_volume = 70;
 static uint32_t g_born;
 static pthread_mutex_t g_mx = PTHREAD_MUTEX_INITIALIZER;
@@ -223,7 +222,7 @@ int main(void) {
     if (!ao_open || !ao_output || !ao_close) { L("audio out symbols missing"); for (;;) sleep(3600); }
 
     // Try ShellUI injection first (audio actually routes to speakers from ShellUI)
-    int sir = sui_inject(&g_sui_pid, &g_sui_ring_addr, &g_sui_overlay_addr,
+    int sir = sui_inject(&g_sui_pid, &g_sui_ring_addr,
                          (void (*)(const char *, ...))L);
     if (sir > 0) {
         g_sui_mode = 1;

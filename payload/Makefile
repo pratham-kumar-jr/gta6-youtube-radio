@@ -127,13 +127,11 @@ $(GEN)/icon0_png.h: assets/icon0.png
 # SceShellUI holds the console's audio-output budget that a payload does not have, so
 # the PCM our clock thread produces is played by a service injected into it. The service
 # ELF is built here and incbin'd (src/svc/svc_embed.S), the same way GTA6-FM did it.
-# NO_OVERLAY: the Mono overlay only drew the title in the wheel; the fused build writes
-# the station name through the game's own text object instead (see gta_game.c).
 SVC_ELF := build/ps5/radio_svc.elf
 
-$(SVC_ELF): src/svc/radio_svc.c src/svc/shellui_inject.c src/svc/shellui_inject.h src/svc/shellui_overlay.h
+$(SVC_ELF): src/svc/radio_svc.c src/svc/shellui_inject.c src/svc/shellui_inject.h
 	@mkdir -p build/ps5
-	$(PS5_PAYLOAD_SDK)/bin/prospero-clang -O2 -Wall -DNO_OVERLAY -Isrc/svc -o $@ \
+	$(PS5_PAYLOAD_SDK)/bin/prospero-clang -O2 -Wall -Isrc/svc -o $@ \
 		src/svc/radio_svc.c src/svc/shellui_inject.c -lkernel_sys -lpthread
 
 # The service ELF is embedded with .incbin, so it must not be text-relocated; the
