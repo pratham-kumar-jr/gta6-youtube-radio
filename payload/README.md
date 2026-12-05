@@ -110,8 +110,11 @@ this build, but the mapping below is what implementing it needs (all RVAs are GT
 
 The sequence is: hook the text lookup, request one image, write 128 rows of RGBA into its plane, then start
 one helper thread that calls `GetTexture` (that call blocks until the render thread serves it, which is why
-it cannot run on a game thread). Two things bit VI-Patch on a real console and are worth knowing before
-writing this:
+it cannot run on a game thread). This payload implements the middle part — decoding the cover and writing
+8 KB into a validated plane (`cover_rgba128` → `gta_write_icon`) — but not the hook that asks for the image,
+because that site (`0x1F6B340`) is already ours for the station name, and a second hook there would collide
+with VI-Patch's own chained hook. Two things bit VI-Patch on a real console and are worth knowing before
+finishing it:
 
 - Once the texture exists, writing new pixels straight into `grcTexture+0x18` updates the shown icon **at
   once, even with the wheel open** — so a per-song cover needs no new texture, just a 64 KB copy per song.
@@ -141,12 +144,14 @@ show two different stations, so whichever payload owns the Custom station, you g
 What the wheel can and can't show, and what hasn't held up to testing, explained once here so repeat reports
 aren't needed:
 
-- **No per-song picture on the radio wheel.** The station entry's icon is a single 128x128 RGBA texture.
-  [VI-Patch](https://github.com/ZiZc3/VI-Patch) shows the way to own it (its `src/radioinject/`): take an
-  image from the game's own UI image factory (`RVA 0x8EE1900`), fill its pixels, and have a helper thread
-  make the GPU texture off the render thread — see [Wheel thumbnails](#wheel-thumbnails) below. That path is
-  not in this build yet; the wheel shows text only, and the song's cover **does** show in the pop-up
-  notification and on the phone page.
+- **No per-song picture on the radio wheel yet.** The cover is decoded to the wheel's 128x128 RGBA format
+  (`cover_rgba128`), and writing it into the icon's pixel memory is implemented and validated
+  (`gta_write_icon`) — VI-Patch showed on a console that such a write shows at once, even with the wheel
+  open. What is missing is the one-time step of getting the game to make that icon image at all: it needs a
+  UI thread to call the game's image factory, which VI-Patch reaches through a 312-byte hook chained in front
+  of the same text lookup this payload already hooks. Adding a second hook at that site is not something to
+  ship untested, so `gta_set_icon()` reports "not available" and the wheel shows text only. The song's cover
+  **does** show in the pop-up notification and on the phone page.
 - **The wheel shows ~30 characters.** YT Radio trims YouTube's title (drops the featured-artist credits list
   many uploads append after `|`, and suffixes like "(Official Video)") so a real song name fits, but very long
   song titles can still be cut.

@@ -903,6 +903,17 @@ static void *popup_thread(void *arg) {
 
         size_t len = 0;
         unsigned char *png = cover_png(it.id, &len);
+        // The wheel icon is a separate, smaller copy: 128x128 RGBA, which is the
+        // format the station's icon image uses. Written once per song change; the
+        // game shows new pixels at once, even with the wheel open.
+        unsigned char *rgba = cover_rgba128(it.id);
+        if (rgba) {
+            int r = gta_set_icon(rgba);
+            if (r == 1) LOG("cover: thumbnail in the wheel icon (%s)", it.id);
+            else if (r == -2) LOG("cover: wheel thumbnail needs the game's icon image, not available");
+            else if (r < 0) LOG("cover: wheel thumbnail failed (%d)", r);
+            free(rgba);
+        }
         int saved = 0;
         if (png) {
             char tmp[520];

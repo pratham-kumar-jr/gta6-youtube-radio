@@ -89,6 +89,9 @@ static int g_skip_installed, g_off_installed, g_cap_installed;
 static uint64_t g_cap_tobj;
 static int g_pad_last;
 static int g_vipatch, g_inplace, g_ext_caves, g_ext_custom;
+// wheel thumbnail: the station's icon image and its pixel plane, once known
+static uint64_t g_icon_obj, g_icon_plane;
+static unsigned g_icon_writes;
 static uint64_t g_cap_site_bak;
 
 int sceKernelGetAppInfo(int pid, void *info);
@@ -587,6 +590,73 @@ void gta_set_name(const char *title) {
     wr(g_base + GTA_NAME_BUF, buf, tl + 1);
 }
 
+// ---- wheel thumbnail ------------------------------------------------------
+// The station's wheel icon is a 128x128 RGBA image. VI-Patch proved on a console
+// (2026-12-04) that writing that image's pixel memory shows at once, even with
+// the wheel open, so a per-song cover only needs the pixels copied - no new
+// texture per song. What it DOES need, once per game session, is for the game to
+// make the image and its texture; the game cannot make a texture from a payload
+// thread, and making one from a game thread deadlocks.
+//
+// Getting that image is the part this build does NOT implement. It needs the
+// image object, which only the game's UI factory produces (RVA 0x8EE1900) when
+// a UI thread asks for it. VI-Patch reaches its UI thread through a 312-byte
+// hook chained in front of the same text lookup this payload uses for the
+// station name; adding that here would mean either duplicating its hook site
+// (the two would fight over 0x1F6B340) or reusing its cave, and neither is
+// something to ship without a console to test on.
+//
+// So: the cover is decoded and ready (cover.c: cover_rgba128), the copy path is
+// written and validated below, and the one missing step is documented rather
+// than faked. gta_set_icon() returns -2 (not available) until it exists.
+
+// Is a candidate really a 128x128 RGBA image whose pixel memory we can write?
+// Runs in the payload process, where kernel_proc_copyout reports a bad address
+// as an error instead of faulting the way a dereference inside the game would.
+static int icon_plane_valid(uint64_t obj, uint64_t *plane_out) {
+    if (!obj || (obj & 7)) return 0;
+    uint64_t desc = 0;
+    if (grd(obj + 0x38, &desc, 8) || !desc) return 0;
+    uint32_t wh[2] = {0, 0};
+    uint64_t pitch = 0, data = 0;
+    if (grd(desc, wh, 4) || grd(desc + 8, &pitch, 8) || grd(desc + 0x10, &data, 8)) return 0;
+    if (wh[0] != 0x80 || wh[1] != 0x80 || pitch != 0x200 || !data) return 0;
+    // prove both ends of the 8 KB plane are readable before writing into it
+    uint8_t probe[8] = {0};
+    if (rd(data, probe, sizeof probe)) return 0;
+    if (rd(data + 0x1FF8, probe, sizeof probe)) return 0;
+    *plane_out = data;
+    return 1;
+}
+
+// Copy a 128x128 RGBA cover into an already-validated icon plane. This is the
+// whole live-update mechanism: kernel_proc_copyin of 8 KB, straight into the
+// texture's pixels. Returns 0 on success.
+int gta_write_icon(uint64_t plane, const unsigned char *rgba128) {
+    if (g_pid < 0 || !plane || !rgba128) return -1;
+    if (wr(plane, rgba128, 128 * 128 * 4)) return -1;
+    g_icon_writes++;
+    return 0;
+}
+
+// 1 = a thumbnail is in use, 0 = not, -2 = not available yet (see above).
+int gta_set_icon(const unsigned char *rgba128) {
+    if (g_pid < 0) return -1;
+    if (!rgba128) { g_icon_plane = 0; return 0; }
+    uint64_t plane = 0;
+    if (!g_icon_plane || !icon_plane_valid(g_icon_obj, &plane)) {
+        LOG("gta: wheel thumbnail needs the game's icon image; not available in this build");
+        return -2;
+    }
+    if (gta_write_icon(plane, rgba128)) { LOG("gta: writing the thumbnail failed"); return -1; }
+    return 1;
+}
+
+int gta_icon_state(void) {
+    if (g_pid < 0) return -1;
+    return g_icon_plane ? 1 : -2;
+}
+
 int gta_in_vehicle(void) {
     if (g_pid < 0) return -1;
     uint64_t ped = 0, words = 0, tbl = 0, cbase = 0, cstride = 0;
@@ -694,6 +764,9 @@ int gta_is_custom(void) { return -1; }
 void gta_set_name(const char *title) { (void)title; }
 int gta_in_vehicle(void) { return -1; }
 int gta_game_paused(void) { return -1; }
+int gta_set_icon(const unsigned char *rgba128) { (void)rgba128; return -2; }
+int gta_icon_state(void) { return -2; }
+int gta_write_icon(uint64_t plane, const unsigned char *rgba128) { (void)plane; (void)rgba128; return -1; }
 int gta_poll_pad(void) { return 0; }
 void gta_tune_custom(void) {}
 int gta_check_readd(void) { return 0; }

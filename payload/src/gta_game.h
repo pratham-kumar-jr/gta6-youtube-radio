@@ -1,6 +1,7 @@
 // GTA VI game integration for the fused build (the station in the radio wheel, the
 // silent-station cave, the radio-off cave, the name capture). See gta_game.c.
 #pragma once
+#include <stdint.h>
 
 // Attach to a running GTA VI; 0 on success. Safe to call repeatedly.
 int gta_attach(void);
@@ -21,6 +22,12 @@ void gta_set_name(const char *title);
 int gta_in_vehicle(void);
 // 1 = the game is paused (pause menu or map open), 0 = playing, -1 = can't tell.
 int gta_game_paused(void);
+// Wheel thumbnail. gta_set_icon: 1 = written, -2 = not available in this build,
+// -1 = error, 0 = cleared. gta_icon_state: 1 = in use, -2 = unavailable.
+int gta_set_icon(const unsigned char *rgba128);
+int gta_icon_state(void);
+// Copy a cover into an icon plane the caller already validated (128x128 RGBA).
+int gta_write_icon(uint64_t plane, const unsigned char *rgba128);
 // R1 + D-pad: 1 next, -1 previous, 0 nothing.
 int gta_poll_pad(void);
 void gta_tune_custom(void);

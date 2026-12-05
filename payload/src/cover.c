@@ -71,7 +71,8 @@ static unsigned char *png_encode(const unsigned char *rgb, int w, int h, size_t 
     return png;
 }
 
-unsigned char *cover_png(const char *video_id, size_t *len) {
+// Download the thumbnail and box-filter it to a centred square of `side` pixels, RGB. NULL on failure.
+static unsigned char *cover_rgb(const char *video_id, int side) {
     char url[128];
     snprintf(url, sizeof url, "https://i.ytimg.com/vi/%s/hqdefault.jpg", video_id);
     http_resp r;
@@ -87,14 +88,15 @@ unsigned char *cover_png(const char *video_id, size_t *len) {
     #define DARK_ROW(y) ({ int d = 1; for (int x = 0; x < w && d; x += 8) { const unsigned char *px = img + ((size_t)(y) * w + x) * 3; d = px[0] < 24 && px[1] < 24 && px[2] < 24; } d; })
     while (top < h / 3 && DARK_ROW(top)) top++;
     while (bottom > h * 2 / 3 && DARK_ROW(bottom)) bottom--;
-    int ph = bottom - top + 1, side = ph < w ? ph : w;
-    int x0 = (w - side) / 2, y0 = top + (ph - side) / 2;
+    int ph = bottom - top + 1, sq = ph < w ? ph : w;
+    int x0 = (w - sq) / 2, y0 = top + (ph - sq) / 2;
 
-    unsigned char *out = malloc(SIDE * SIDE * 3);
-    for (int y = 0; y < SIDE; y++)            // box filter down to 256x256
-        for (int x = 0; x < SIDE; x++) {
-            int sx0 = x0 + x * side / SIDE, sx1 = x0 + (x + 1) * side / SIDE;
-            int sy0 = y0 + y * side / SIDE, sy1 = y0 + (y + 1) * side / SIDE;
+    unsigned char *out = malloc((size_t)side * side * 3);
+    if (!out) { stbi_image_free(img); return NULL; }
+    for (int y = 0; y < side; y++)            // box filter down to side x side
+        for (int x = 0; x < side; x++) {
+            int sx0 = x0 + x * sq / side, sx1 = x0 + (x + 1) * sq / side;
+            int sy0 = y0 + y * sq / side, sy1 = y0 + (y + 1) * sq / side;
             if (sx1 <= sx0) sx1 = sx0 + 1;
             if (sy1 <= sy0) sy1 = sy0 + 1;
             unsigned sum[3] = {0}, n = 0;
@@ -103,11 +105,32 @@ unsigned char *cover_png(const char *video_id, size_t *len) {
                     const unsigned char *px = img + ((size_t)sy * w + sx) * 3;
                     sum[0] += px[0]; sum[1] += px[1]; sum[2] += px[2]; n++;
                 }
-            unsigned char *o = out + ((size_t)y * SIDE + x) * 3;
+            unsigned char *o = out + ((size_t)y * side + x) * 3;
             o[0] = (unsigned char)(sum[0] / n); o[1] = (unsigned char)(sum[1] / n); o[2] = (unsigned char)(sum[2] / n);
         }
     stbi_image_free(img);
+    return out;
+}
+
+unsigned char *cover_png(const char *video_id, size_t *len) {
+    unsigned char *out = cover_rgb(video_id, SIDE);
+    if (!out) return NULL;
     unsigned char *png = png_encode(out, SIDE, SIDE, len);
     free(out);
     return png;
+}
+
+unsigned char *cover_rgba128(const char *video_id) {
+    unsigned char *rgb = cover_rgb(video_id, 128);
+    if (!rgb) return NULL;
+    unsigned char *rgba = malloc(128 * 128 * 4);
+    if (!rgba) { free(rgb); return NULL; }
+    for (size_t i = 0, n = 128 * 128; i < n; i++) {
+        rgba[i * 4 + 0] = rgb[i * 3 + 0];
+        rgba[i * 4 + 1] = rgb[i * 3 + 1];
+        rgba[i * 4 + 2] = rgb[i * 3 + 2];
+        rgba[i * 4 + 3] = 0xFF;               // opaque: the icon is drawn flat
+    }
+    free(rgb);
+    return rgba;
 }
