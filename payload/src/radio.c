@@ -1,9 +1,10 @@
 // The radio engine.
 //
 //   decoder thread:  queue -> yt_player -> track_play -> PCM ring (about 12 s ahead)
-//   clock thread:    every 24 ms takes 1152 frames from the ring (or silence) -> shine MP3 -> every listener
-//   follower thread: asks GTA6-FM (UDP 9112 "status") whether it is playing us; when it isn't, the ring isn't
-//                    read (the song waits) and the stream carries silence, so GTA6-FM never drops it.
+//   clock thread:    every 24 ms takes 1152 frames from the ring (or silence) -> the speaker service
+//   follower thread: keeps the station at the front of GTA VI's wheel and decides whether the ring should be
+//                    read: while the car radio isn't on our station, the song waits and the ring carries
+//                    silence, so the station is never dropped.
 //
 // The ring carries "marks" (where each song starts), so "now playing", the ICY title and the elapsed time change
 // exactly when the listener hears the new song, not when the decoder starts on it.
@@ -68,8 +69,8 @@ static mark now;                          // what the listener hears
 static int have_now;
 static int user_paused, listening, volume = 100;
 static int popups = 1;                    // a "now playing" pop-up on the TV when a song starts in the car
-static int gta = 1;                       // GTA VI: start GTA6-FM and play in the car
-static int car_on;                        // GTA6-FM is playing our station
+static int gta = 1;                       // GTA VI: add the station and play in the car
+static int car_on;                        // our station is the one the car radio is on
 static int game_front = 1;                // GTA VI is the app in front (not the home screen)
 static unsigned now_seq;                  // bumped when the song heard changes
 static unsigned char *cover_data;         // the current song's cover (PNG), for /cover.png
@@ -79,7 +80,7 @@ static char cover_id[16];
 // ---- listeners
 typedef struct {
     int fd, icy, alive;
-    int browser;                          // "Listen on this device" (/listen): plays whatever GTA6-FM does
+    int browser;                          // "Listen on this device" (/listen): plays the same audio here
     char ip[16];
     unsigned char data[LQ][CHUNK_MAX];
     int dlen[LQ];
@@ -93,9 +94,9 @@ static listener *ls[MAX_LISTENERS];
 static unsigned char backlog[BACKLOG][CHUNK_MAX];
 static int backlog_len[BACKLOG], backlog_head, backlog_count;
 #ifdef YTR_PS5
-static char ps5_ip[16] = "127.0.0.1";    // GTA6-FM runs on the same console
+static char ps5_ip[16] = "127.0.0.1";    // the radio runs on the same console
 #else
-static char ps5_ip[16];                   // the last address that tuned in (GTA6-FM's control port is there)
+static char ps5_ip[16];                   // the last address that tuned in (its control port is there)
 #endif
 static unsigned long long bytes_out;
 
@@ -478,7 +479,7 @@ static int listener_listening(listener *l) {
     return l->alive && (l->dropping_since == 0 || now_s() - l->dropping_since < STALL_S);
 }
 
-// GTA6-FM's wheel only shows ~30 characters, so the song title goes first: "Title" alone if "Title - Artist"
+// The wheel only shows ~30 characters, so the song title goes first: "Title" alone if "Title - Artist"
 // wouldn't fit, since the title is what someone actually reads the wheel to find out.
 static void icy_title(char *out, size_t len) {
     pthread_mutex_lock(&mu);
@@ -573,7 +574,7 @@ void radio_serve_listener(int fd, const char *ip, int icy, const char *path) {
                     icy_title(t, sizeof t);
                     if (!strcmp(t, sent_title)) { meta[0] = 0; bad = send_all(fd, meta, 1); continue; }
                     snprintf(sent_title, sizeof sent_title, "%s", t);
-                    // GTA6-FM cuts the title at the first ': use a typographic apostrophe instead
+                    // The wheel cuts the title at the first ': use a typographic apostrophe instead
                     char text[600];
                     size_t tn = (size_t)snprintf(text, sizeof text, "StreamTitle='");
                     for (const char *p = t; *p && tn < sizeof text - 8; p++) {
@@ -691,7 +692,7 @@ static void *clock_thread(void *arg) {
     return NULL;
 }
 
-// ------------------------------------------------------------------ GTA6-FM control + follower
+// ------------------------------------------------------------------ control + follower
 int radio_ps5_cmd(const char *cmd, char *reply, size_t rlen) {
     char ip[16];
     pthread_mutex_lock(&lmu);
@@ -754,7 +755,7 @@ static void *follower_thread(void *arg) {
     int game_ok = 0, co = 0;
     for (unsigned tick = 0;; tick++) {
         // In the fused build the game itself says whether our station is the one
-        // playing: no GTA6-FM, no status query over UDP.
+        // playing: the game is asked directly, no status query over UDP.
         if (!game_ok) {
             if (gta_attach() == 0) {
                 if (!gta_add_station() && gta_install() > 0) {
@@ -910,8 +911,8 @@ static void *popup_thread(void *arg) {
         if (rgba) {
             int r = gta_set_icon(rgba);
             if (r == 1) LOG("cover: thumbnail in the wheel icon (%s)", it.id);
-            else if (r == -2) LOG("cover: wheel thumbnail needs the game's icon image, not available");
-            else if (r < 0) LOG("cover: wheel thumbnail failed (%d)", r);
+            else if (r == 0) LOG("cover: wheel icon not drawn yet, thumbnail will follow");
+            else LOG("cover: wheel thumbnail failed (%d)", r);
             free(rgba);
         }
         int saved = 0;
@@ -930,7 +931,7 @@ static void *popup_thread(void *arg) {
         // the system draws pop-ups itself and can't read our files: it fetches the picture from our server
         // (?v= makes each song's cover a new address, so it isn't shown the previous one)
         // the pop-up's own icon field never got fetched when pointed at our http://127.0.0.1 server (only
-        // GTA6-FM's own request for cover.png ever showed up in the log) - trying YouTube's public https
+        // the old player's own request for cover.png ever showed up in the log) - trying YouTube's public https
         // thumbnail directly instead, since that is the ordinary case for a system image fetcher
         char url[160];
         if (png) snprintf(url, sizeof url, "https://i.ytimg.com/vi/%s/hqdefault.jpg", it.id);

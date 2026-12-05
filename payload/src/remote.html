@@ -48,7 +48,7 @@
 <form id="f"><input type="search" id="qs" placeholder="Search, or paste a YouTube link" enterkeyhint="search" autocomplete="off"><button class="sm">Go</button></form>
 <div class="card" id="rc" style="display:none"><h2>Results</h2><ul id="res"></ul></div>
 <div class="card"><h2>GTA VI</h2>
- <label><input type="checkbox" id="gta" onchange="setgta(this.checked)"> Play in GTA VI's car radio (starts GTA6-FM)</label>
+ <label><input type="checkbox" id="gta" onchange="setgta(this.checked)"> Play in GTA VI's car radio</label>
  <div class="st" id="gst" style="text-align:left"></div>
 </div>
 <div class="card" id="car" style="display:none"><h2>Car radio (PS5)</h2>
@@ -108,7 +108,7 @@ function listen(){
   p.src='/listen?t='+Date.now();p.play().catch(()=>{});listening=true;$('lb').innerHTML='&#9632; Stop listening here';
 }
 async function setgta(on){
-  gmsg='…';$('gst').textContent=on?'Starting GTA6-FM…':'Turning off…';
+  gmsg='…';$('gst').textContent=on?'Turning the station on…':'Turning off…';
   try{const j=await post('/api/cmd?c=gta&v='+(on?1:0));$('gst').textContent=j.msg}catch(e){$('gst').textContent='Failed'}
   setTimeout(()=>{gmsg=''},6000);poll();
 }

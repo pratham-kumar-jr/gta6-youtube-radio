@@ -77,6 +77,13 @@
 // both), so it is the one honest "map or pause menu is open" signal the game offers. Read only.
 #define RVA_TIMEFLAGS 0xADB71ACu
 
+// Icon lookup tables (from VI-Patch's payload, RADIO-INJECT.md sec. 7 step 4): icon key -> texture.
+// Read only, through the payload process; see icon_texture().
+#define RVA_ICON_BUCKET 0xE379C10u
+#define RVA_ICON_COUNT  0xE377C00u
+#define RVA_ICON_OBJP   0xE376C00u
+#define RVA_ICON_SLOTS  0xE76F230u
+
 // The three bytes the game has at each hook site before anyone patches it; used to
 // tell "untouched" from "already hooked by another payload".
 static const uint8_t SITE_ORIG[7] = { 0x48, 0x8b, 0x3d, 0xb3, 0x54, 0xc5, 0x05 };
@@ -89,9 +96,10 @@ static int g_skip_installed, g_off_installed, g_cap_installed;
 static uint64_t g_cap_tobj;
 static int g_pad_last;
 static int g_vipatch, g_inplace, g_ext_caves, g_ext_custom;
-// wheel thumbnail: the station's icon image and its pixel plane, once known
-static uint64_t g_icon_obj, g_icon_plane;
+// wheel thumbnail: the texture our UI row's icon key resolves to, and its pixel plane once found
+static uint64_t g_icon_tex, g_icon_plane;
 static unsigned g_icon_writes;
+static char g_icon_layout;                 // 'd' direct grcTexture, 'w' UI wrapper, 0 unknown
 static uint64_t g_cap_site_bak;
 
 int sceKernelGetAppInfo(int pid, void *info);
@@ -591,47 +599,115 @@ void gta_set_name(const char *title) {
 }
 
 // ---- wheel thumbnail ------------------------------------------------------
-// The station's wheel icon is a 128x128 RGBA image. VI-Patch proved on a console
-// (2026-12-04) that writing that image's pixel memory shows at once, even with
-// the wheel open, so a per-song cover only needs the pixels copied - no new
-// texture per song. What it DOES need, once per game session, is for the game to
-// make the image and its texture; the game cannot make a texture from a payload
-// thread, and making one from a game thread deadlocks.
+// The station's wheel row borrows the donor station's icon key (ui_entry() copies it into the UI table),
+// so the picture the wheel draws is the one the game made for THAT key. We do not make a texture: making
+// one needs a UI thread to call the game's image factory, and this payload already owns the only site that
+// reaches one (0x1F6B340) for the station name. Instead we find the texture the game already made for the
+// donor key and write our cover straight into its pixel memory. VI-Patch verified on a console
+// (2026-12-04) that such a write shows at once, even with the wheel open, and that no new texture is
+// needed per song - so this is the whole live-update mechanism.
 //
-// Getting that image is the part this build does NOT implement. It needs the
-// image object, which only the game's UI factory produces (RVA 0x8EE1900) when
-// a UI thread asks for it. VI-Patch reaches its UI thread through a 312-byte
-// hook chained in front of the same text lookup this payload uses for the
-// station name; adding that here would mean either duplicating its hook site
-// (the two would fight over 0x1F6B340) or reusing its cave, and neither is
-// something to ship without a console to test on.
-//
-// So: the cover is decoded and ready (cover.c: cover_rgba128), the copy path is
-// written and validated below, and the one missing step is documented rather
-// than faked. gta_set_icon() returns -2 (not available) until it exists.
+// Two things this must never do, both learned from VI-Patch on hardware:
+//   - never put our own texture into the game's streaming icon slot (its unload path frees that slot
+//     through the streaming pool; ours is not from that pool -> int 0x41, VI-Patch issue #135).
+//     We only ever WRITE PIXELS into a texture the game itself owns, so there is nothing to free.
+//   - never dereference inside the game: every step here runs in the payload process through
+//     kernel_proc_copyout, where a bad address is an error instead of a fault.
 
-// Is a candidate really a 128x128 RGBA image whose pixel memory we can write?
-// Runs in the payload process, where kernel_proc_copyout reports a bad address
-// as an error instead of faulting the way a dereference inside the game would.
-static int icon_plane_valid(uint64_t obj, uint64_t *plane_out) {
-    if (!obj || (obj & 7)) return 0;
-    uint64_t desc = 0;
-    if (grd(obj + 0x38, &desc, 8) || !desc) return 0;
-    uint32_t wh[2] = {0, 0};
-    uint64_t pitch = 0, data = 0;
-    if (grd(desc, wh, 4) || grd(desc + 8, &pitch, 8) || grd(desc + 0x10, &data, 8)) return 0;
-    if (wh[0] != 0x80 || wh[1] != 0x80 || pitch != 0x200 || !data) return 0;
-    // prove both ends of the 8 KB plane are readable before writing into it
-    uint8_t probe[8] = {0};
-    if (rd(data, probe, sizeof probe)) return 0;
-    if (rd(data + 0x1FF8, probe, sizeof probe)) return 0;
-    *plane_out = data;
-    return 1;
+// Our UI row's icon key (ui_entry() sets it to the donor's). Read live rather than cached: the game
+// rebuilds the table when a save loads, and a stale key would point at the wrong texture.
+static uint64_t icon_key(void) {
+    uint64_t tab = 0;
+    uint16_t cnt = 0;
+    if (!g_obj || !g_clone) return 0;
+    if (rd(g_obj + O_TAB, &tab, 8) || !tab) return 0;
+    if (rd(g_obj + O_TAB_CNT, &cnt, 2) || !cnt || cnt > 64) return 0;
+    static uint8_t t[64 * 0x18];
+    if (rd(tab, t, (size_t)cnt * 0x18)) return 0;
+    for (uint32_t i = 0; i < cnt; i++) {
+        uint32_t h;
+        memcpy(&h, t + i * 0x18, 4);
+        if (h != RC_HASH) continue;
+        uint64_t key;
+        memcpy(&key, t + i * 0x18 + 8, 8);
+        return key;
+    }
+    return 0;
 }
 
-// Copy a 128x128 RGBA cover into an already-validated icon plane. This is the
-// whole live-update mechanism: kernel_proc_copyin of 8 KB, straight into the
-// texture's pixels. Returns 0 on success.
+// Resolve an icon key to the texture the game made for it. Layout from VI-Patch's payload (game
+// 0x2917FA0, read here without calling it):
+//   bucket  [0xE379C10 + (key & 0xFFF) * 8]      entries, low 41 bits == key >> 23
+//   count   u16 [0xE377C00 + (key & 0xFFF) * 2]
+//   object  [[0xE376C00 + page * 8]] + off       page = bits 41..48, off = (bits 49..63) * 8
+//   slot    [0xE76F230] + (u16 [object + 6] << 4); +0 = texture
+// The row only exists after the wheel has drawn it once, so a miss here is normal before then.
+static uint64_t icon_texture(uint64_t key) {
+    uint64_t bucket = 0, base = 0, slotbase = 0;
+    uint16_t n = 0;
+    if (grd(g_base + RVA_ICON_BUCKET + (uint64_t)(key & 0xFFF) * 8, &bucket, 8) || !bucket) return 0;
+    if (grd(g_base + RVA_ICON_COUNT + (uint64_t)(key & 0xFFF) * 2, &n, 2) || !n || n > 512) return 0;
+    if (grd(g_base + RVA_ICON_OBJP, &base, 8) || !base) return 0;
+    if (grd(g_base + RVA_ICON_SLOTS, &slotbase, 8) || !slotbase) return 0;
+
+    static uint64_t ent[512];
+    if (n > sizeof ent / sizeof *ent) return 0;
+    if (grd(bucket, ent, (size_t)n * 8)) return 0;
+
+    uint64_t want = (uint64_t)key >> 23;
+    for (uint32_t i = 0; i < n; i++) {
+        if ((ent[i] & 0x1FFFFFFFFFfull) != want) continue;
+        uint32_t page = (uint32_t)((ent[i] >> 41) & 0xFF);
+        uint64_t off = (ent[i] >> 49) * 8;
+        uint64_t pagep = 0, obj = 0;
+        if (grd(base + (uint64_t)page * 8, &pagep, 8) || !pagep) return 0;
+        if (grd(pagep + off, &obj, 8) || !obj) return 0;
+        uint16_t idx = 0;
+        if (grd(obj + 6, &idx, 2)) return 0;
+        uint64_t tex = 0;
+        if (grd(slotbase + (uint64_t)idx * 0x10, &tex, 8) || !tex) return 0;
+        return tex;
+    }
+    return 0;
+}
+
+// Is this really a 128x128 RGBA picture whose pixel memory we can write? Returns the pixel address, or 0.
+// Two layouts exist in the game and the wheel's slot can hold either, so both are tried:
+//   - a grcTexture: pixels at +0x18, size not always page-aligned (VI-Patch saw 0x...ac00)
+//   - a UI texture wrapper: pixels at [[+0x60] + 0x18]
+// Both report 128x128 at +0x38 (VI-Patch's tex_dims_ok reads that on both kinds). Each candidate is probed
+// at both ends before a single byte is written, because a region can be readable at its start and unmapped
+// at its end. Which layout hit is logged, so a console run says immediately whether this guess held.
+static uint64_t icon_plane_at(uint64_t mem) {
+    if (!mem || (mem & 0xFF)) return 0;
+    uint8_t probe[8] = { 0 };
+    if (rd(mem, probe, sizeof probe)) return 0;
+    if (rd(mem + 128 * 512 - 8, probe, sizeof probe)) return 0;
+    return mem;
+}
+
+static uint64_t icon_plane(uint64_t tex) {
+    if (!tex || (tex & 7)) return 0;
+    uint16_t wh[2] = { 0, 0 };
+    if (grd(tex + 0x38, wh, 4)) return 0;
+    if (wh[0] != 0x80 || wh[1] != 0x80) return 0;
+
+    uint64_t mem = 0;
+    if (!grd(tex + 0x18, &mem, 8) && (g_icon_plane = icon_plane_at(mem))) {
+        g_icon_layout = 'd';                 // direct: a grcTexture
+        return g_icon_plane;
+    }
+    uint64_t wrap = 0;
+    if (!grd(tex + 0x60, &wrap, 8) && wrap && !grd(wrap + 0x18, &mem, 8) && (g_icon_plane = icon_plane_at(mem))) {
+        g_icon_layout = 'w';                 // wrapped: a UI texture around a grcTexture
+        return g_icon_plane;
+    }
+    g_icon_layout = 0;
+    return 0;
+}
+
+// Copy a 128x128 RGBA cover into an already-validated icon plane (128 rows of 512 B).
+// This is the whole per-song update: one 64 KB copy, no texture, no UI thread.
 int gta_write_icon(uint64_t plane, const unsigned char *rgba128) {
     if (g_pid < 0 || !plane || !rgba128) return -1;
     if (wr(plane, rgba128, 128 * 128 * 4)) return -1;
@@ -639,22 +715,31 @@ int gta_write_icon(uint64_t plane, const unsigned char *rgba128) {
     return 0;
 }
 
-// 1 = a thumbnail is in use, 0 = not, -2 = not available yet (see above).
+// Offer a 128x128 RGBA cover for the station's wheel row (NULL clears it).
+// 1 = written, 0 = no icon key yet or the row has not been drawn, -1 = error.
 int gta_set_icon(const unsigned char *rgba128) {
     if (g_pid < 0) return -1;
     if (!rgba128) { g_icon_plane = 0; return 0; }
-    uint64_t plane = 0;
-    if (!g_icon_plane || !icon_plane_valid(g_icon_obj, &plane)) {
-        LOG("gta: wheel thumbnail needs the game's icon image; not available in this build");
-        return -2;
+    uint64_t plane = icon_plane(g_icon_tex);
+    if (!plane) {
+        uint64_t key = icon_key();
+        if (!key) return 0;                     // no donor icon yet: nothing to draw into
+        uint64_t tex = icon_texture(key);
+        if (!tex) { g_icon_tex = 0; return 0; } // the wheel has not drawn the row yet
+        plane = icon_plane(tex);
+        if (!plane) { g_icon_tex = 0; return -1; }
+        g_icon_tex = tex;
+        g_icon_plane = plane;
+        LOG("gta: wheel icon texture %llx, pixels %llx (%s)", (unsigned long long)tex, (unsigned long long)plane, g_icon_layout == 'w' ? "wrapped" : "direct");
     }
     if (gta_write_icon(plane, rgba128)) { LOG("gta: writing the thumbnail failed"); return -1; }
     return 1;
 }
 
+// 1 = a thumbnail is in use, 0 = not (yet), -1 = no game.
 int gta_icon_state(void) {
     if (g_pid < 0) return -1;
-    return g_icon_plane ? 1 : -2;
+    return g_icon_plane ? 1 : 0;
 }
 
 int gta_in_vehicle(void) {

@@ -74,8 +74,8 @@ static void single_instance(void) {
 
 static void usage(void) {
     puts("usage: ytradio [--port 8010] [--data-dir DIR] [--ctl-port 9112] [--no-follow] [--stations]\n"
-         "  --no-follow  keep playing when GTA6-FM isn't playing our station\n"
-         "  --stations   print the lines for GTA6-FM's stations.txt and exit");
+         "  --no-follow  keep playing when GTA VI isn't playing our station\n"
+         "  --stations   print station lines for an external player and exit");
 }
 
 int main(int argc, char **argv) {
@@ -107,8 +107,8 @@ int main(int argc, char **argv) {
     const char *stream_host = ip;
 #endif
     if (stations) {
-        printf("# YT Radio (ytradio). GTA6-FM sorts stations by name and starts on the first:\n"
-               "# on \"!1 YT Music\", R1 + D-pad Right = next song, R1 + D-pad Left = previous song.\n"
+        printf("# YT Radio (ytradio). Stations are sorted by name; the first one is the default.\n"
+               "# On \"!1 YT Music\", R1 + D-pad Right = next song, R1 + D-pad Left = previous song.\n"
                "!1 YT Music=http://%s:%d/ytm\n!2 YT Music next song=http://%s:%d/next\n"
                "~ YT Music previous song=http://%s:%d/prev\n",
                stream_host, port, stream_host, port, stream_host, port);
