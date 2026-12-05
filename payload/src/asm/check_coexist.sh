@@ -10,6 +10,8 @@
 set -eu
 cd "$(dirname "$0")"
 VI_PATCH="${VI_PATCH:-$HOME/.hermes/profiles/dev/cache/scratch/vi-patch/src}"
+# Accept either the VI-Patch checkout or its src/ directory.
+if [ -f "$VI_PATCH/src/check_caves.py" ]; then VI_PATCH="$VI_PATCH/src"; fi
 
 if [ ! -f "$VI_PATCH/check_caves.py" ]; then
     echo "  VI-Patch checkout not found at $VI_PATCH (set VI_PATCH=...), skipped"
