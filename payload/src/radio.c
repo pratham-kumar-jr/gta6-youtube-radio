@@ -10,11 +10,12 @@
 #include "radio.h"
 #include "log.h"
 #include "cover.h"
-#include "gta.h"
+#include "gta_game.h"
 #include "homeapp.h"
 #include "net.h"
 #include "notify.h"
 #include "skip.h"
+#include "speaker.h"
 #include "track.h"
 #include "yt.h"
 
@@ -32,7 +33,7 @@
 #include <time.h>
 #include <unistd.h>
 
-#include "layer3.h"   // shine
+#include "layer3.h"   // shine (still used for the /listen browser stream)
 
 #define SPP 1152                         // samples per MP3 frame (MPEG-1 layer III)
 #define RING_FRAMES (TRACK_RATE * 12)
@@ -602,27 +603,33 @@ void radio_serve_listener(int fd, const char *ip, int icy, const char *path) {
     free(l);
 }
 
-// ------------------------------------------------------------------ clock thread: ring -> MP3 in real time
+// ------------------------------------------------------------------ clock thread: ring -> the speaker
 static void *clock_thread(void *arg) {
     (void)arg;
-    shine_config_t cfg;
-    shine_set_config_mpeg_defaults(&cfg.mpeg);
-    cfg.wave.channels = PCM_STEREO;
-    cfg.wave.samplerate = TRACK_RATE;
-    cfg.mpeg.mode = STEREO;
-    cfg.mpeg.bitr = BITRATE;
-    shine_t enc = shine_initialise(&cfg);
-    if (!enc) { LOG("shine_initialise failed"); return NULL; }
-    int spp = shine_samples_per_pass(enc);
-    if (spp != SPP) LOG("shine: %d samples per pass", spp);
-    int16_t *pcm = calloc((size_t)spp * 2, sizeof *pcm);
+    // The fused build decodes once and sends PCM straight to the speaker service in
+    // SceShellUI. No MP3 encoder, no HTTP stream, no second decode.
+    if (!speaker_alive(1000)) {
+        LOG("clock: speaker service is not answering on UDP 9110");
+        // Keep going: it may be injected a moment later, and the ring must still
+        // advance so the song markers stay honest.
+    }
+
+    int16_t *pcm = calloc(PCM_FRAMES * 2, sizeof *pcm);
+    if (!pcm) return NULL;
+    int last_vol = -1, last_paused = -1;
+
+    // The phone/browser "listen" stream still speaks MP3; it is encoded only while
+    // someone is actually listening, so the fused path never pays for it.
+    shine_t enc = NULL;
+    int spp = PCM_FRAMES;
+    unsigned char *mp3buf = NULL;
 
     double next = now_s();
     for (;;) {
         pthread_mutex_lock(&mu);
         int paused = user_paused || (g_opt.follow && !listening);
         uint64_t avail = wtot - rtot;
-        int take = paused ? 0 : (avail < (uint64_t)spp ? (int)avail : spp);
+        int take = paused ? 0 : (avail < (uint64_t)PCM_FRAMES ? (int)avail : PCM_FRAMES);
         for (int i = 0; i < take; i++) {
             int pos = (int)((rtot + (uint64_t)i) % RING_FRAMES);
             pcm[i * 2] = ring[pos * 2];
@@ -641,16 +648,42 @@ static void *clock_thread(void *arg) {
         if (take) pthread_cond_broadcast(&cv);
         pthread_mutex_unlock(&mu);
 
-        memset(pcm + take * 2, 0, sizeof *pcm * (size_t)(spp - take) * 2);
-        if (vol < 100) {
-            int g = vol * vol * 65536 / 10000;          // perceptual-ish curve
-            for (int i = 0; i < take * 2; i++) pcm[i] = (int16_t)((pcm[i] * g) >> 16);
-        }
-        int written = 0;
-        unsigned char *mp3 = shine_encode_buffer_interleaved(enc, pcm, &written);
-        if (mp3 && written > 0) broadcast(mp3, written);
+        // The service applies the volume itself, which keeps the samples intact.
+        if (vol != last_vol) { speaker_set_volume(vol); last_vol = vol; }
+        if (paused != last_paused) { speaker_pause(paused); last_paused = paused; }
 
-        next += (double)spp / TRACK_RATE;
+        if (take) {
+            memset(pcm + take * 2, 0, sizeof *pcm * (size_t)(PCM_FRAMES - take) * 2);
+            speaker_write(pcm, PCM_FRAMES);
+
+            // Someone on the phone? Encode this pass for them.
+            pthread_mutex_lock(&lmu);
+            int someone = 0;
+            for (int i = 0; i < MAX_LISTENERS; i++) if (ls[i] && ls[i]->alive) { someone = 1; break; }
+            pthread_mutex_unlock(&lmu);
+            if (someone) {
+                if (!enc) {
+                    shine_config_t cfg;
+                    shine_set_config_mpeg_defaults(&cfg.mpeg);
+                    cfg.wave.channels = PCM_STEREO;
+                    cfg.wave.samplerate = TRACK_RATE;
+                    cfg.mpeg.mode = STEREO;
+                    cfg.mpeg.bitr = BITRATE;
+                    enc = shine_initialise(&cfg);
+                    if (enc) spp = shine_samples_per_pass(enc);
+                    mp3buf = calloc((size_t)spp * 2, sizeof *mp3buf);
+                }
+                if (enc && mp3buf) {
+                    int n = spp < PCM_FRAMES ? spp : PCM_FRAMES;
+                    memcpy(mp3buf, pcm, (size_t)n * 4);
+                    int written = 0;
+                    unsigned char *mp3 = shine_encode_buffer_interleaved(enc, (int16_t *)mp3buf, &written);
+                    if (mp3 && written > 0) broadcast(mp3, written);
+                }
+            }
+        }
+
+        next += (double)PCM_FRAMES / TRACK_RATE;
         double wait = next - now_s();
         if (wait < -1.0) next = now_s();                 // fell far behind (the machine slept): don't burst
         else if (wait > 0) usleep((useconds_t)(wait * 1e6));
@@ -684,18 +717,28 @@ int radio_ps5_cmd(const char *cmd, char *reply, size_t rlen) {
 }
 
 #ifdef YTR_PS5
-int sceSystemServiceGetAppFocusedAppStatus(void *out);
-// Is the game (the "big app") in front? The status's byte 15 is 1 while it is, 0 on the home screen or with
-// another app in front (seen on GTA VI 01.002.001, 2026-12-04).
+// Which app has focus. The signature is undocumented; the buffer is the 1st argument and its first
+// int32 is the focused app id (verified on FW 11.60 with a probe: the game's id while playing, the
+// system UI's id on the PS5 menu). The 2nd argument gets a spare buffer in case a firmware uses it.
+int sceSystemServiceGetAppFocusedAppStatus(void *out, void *spare);
+int sceSystemServiceGetAppIdOfRunningBigApp(void);
+// Is the game (the "big app") in front? Compares the focused app id against the running big app's id
+// rather than reading one status byte, so it also covers "another app in front".
+// Returns 1 = game in front, 0 = home screen / menu / other app, -1 = can't tell.
 static int game_in_front(void) {
-    static int last = -1;
-    unsigned char st[64];
-    memset(st, 0, sizeof st);
-    if (sceSystemServiceGetAppFocusedAppStatus(st)) return 1;     // can't tell: don't pause
-    int front = st[15] == 1;
+    static int last = -2;
+    static unsigned char b1[1024] __attribute__((aligned(16))), b2[1024] __attribute__((aligned(16)));
+    int app = sceSystemServiceGetAppIdOfRunningBigApp();
+    if (app <= 0) return 0;                       // no game running at all
+    memset(b1, 0, sizeof b1);
+    memset(b2, 0, sizeof b2);
+    if (sceSystemServiceGetAppFocusedAppStatus(b1, b2)) return -1;
+    int focused = 0;
+    memcpy(&focused, b1, sizeof focused);
+    int front = (focused == app) ? 1 : 0;
     if (front != last) {
-        LOG("focus: %s (%02x%02x%02x%02x %02x%02x%02x%02x)", front ? "game in front" : "home screen / other app",
-            st[0], st[1], st[2], st[3], st[12], st[13], st[14], st[15]);
+        LOG("focus: %s (focused 0x%x, game 0x%x)", front ? "game in front" : "home screen / other app",
+            (unsigned)focused, (unsigned)app);
         last = front;
     }
     return front;
@@ -708,30 +751,77 @@ static void *follower_thread(void *arg) {
     (void)arg;
     double quiet_since = 0;
     int car = 0;
+    int game_ok = 0, co = 0;
     for (unsigned tick = 0;; tick++) {
-        // a browser ("Listen on this device") that reads us, or GTA6-FM playing our station in the car
-        int gta_conn = 0, gta_reading = 0, browser = 0;
+        // In the fused build the game itself says whether our station is the one
+        // playing: no GTA6-FM, no status query over UDP.
+        if (!game_ok) {
+            if (gta_attach() == 0) {
+                if (!gta_add_station() && gta_install() > 0) {
+                    game_ok = 1;
+                    co = gta_coexist_info();
+                    LOG("gta: attached (coexist 0x%x)", co);
+                } else {
+                    LOG("gta: attached but the station/caves are not usable");
+                }
+            }
+            pthread_mutex_lock(&mu);
+            int want = gta;
+            pthread_mutex_unlock(&mu);
+            if (!want) game_ok = 0;
+        } else if (tick % 8 == 0) {          // the game restarted or was closed
+            if (gta_is_custom() < 0) {
+                LOG("gta: lost the game, will re-attach");
+                gta_uninstall();
+                game_ok = 0;
+                car = 0;
+            }
+        }
+
+        int browser = 0;
         pthread_mutex_lock(&lmu);
         for (int i = 0; i < MAX_LISTENERS; i++) {
             if (!ls[i] || !ls[i]->alive) continue;
-            if (ls[i]->browser) { if (listener_listening(ls[i])) browser = 1; }
-            else { gta_conn = 1; if (listener_listening(ls[i])) gta_reading = 1; }
+            if (ls[i]->browser && listener_listening(ls[i])) browser = 1;
         }
         pthread_mutex_unlock(&lmu);
-        if (!gta_conn) car = 0;
-        else if (tick % 4 == 0) {          // ask GTA6-FM every 2 s (it logs each "status" in its radio.log)
-            char st[512];
-            if (radio_ps5_cmd("status", st, sizeof st) == 0) car = !strncmp(st, "playing", 7);
-            else car = gta_reading;        // no GTA6-FM answering (a test player): whether it still reads us
+
+        if (game_ok) {
+            int c = gta_is_custom();
+            if (c >= 0) car = c;
+            if (tick % 16 == 0) {            // every 4 s: the wheel rebuilds the list
+                if (gta_check_readd()) {
+                    LOG("gta: station dropped from the wheel, re-adding");
+                    gta_add_station();
+                }
+            }
+            if (car) {
+                int pad = gta_poll_pad();
+                if (pad > 0) radio_next();
+                else if (pad < 0) radio_prev();
+            }
         }
+
         pthread_mutex_lock(&mu);
         int want_gta = gta;
         pthread_mutex_unlock(&mu);
-        int front = want_gta ? game_in_front() : 1;
-        // NOT YET TRUSTED: game_in_front() has misread "home screen" while actually in a car in-game, which
-        // wrongly paused a playing song. Until the right status byte is confirmed on real hardware, it is only
-        // logged (see focus: lines) and never overrides GTA6-FM's own "playing" status.
-        int on = car || browser;
+        if (!want_gta) car = 0;
+        // Two independent reasons the game's own audio should be silent, both read only:
+        //   paused  - the pause menu or the map is open (the game stops, so its radio stops);
+        //   away    - the game is not the focused app (home screen, another app in front).
+        // `front` is -1 when the system call cannot tell; that never pauses, because a wrong
+        // pause is worse than a song that keeps playing for a moment.
+        int paused = 0, front = 1;
+        if (game_ok) {
+            int p = gta_game_paused();
+            if (p > 0) paused = 1;
+        }
+        if (want_gta) {
+            int f = game_in_front();
+            if (f >= 0) front = f;
+        }
+        int away = front == 0;
+        int on = (car && !paused && !away) || browser;
         pthread_mutex_lock(&mu);
         game_front = front;
         int was = listening, car_was = car_on;
@@ -745,8 +835,13 @@ static void *follower_thread(void *arg) {
         int is = listening;
         if (changed) pthread_cond_broadcast(&cv);      // (the pop-up thread waits for the car to listen)
         pthread_mutex_unlock(&mu);
-        if (was != is) LOG(is ? "listening (%s): play" : "nobody listening: pause%s", is ? (car ? "car" : "browser") : "");
-        usleep(500000);
+        if (was != is) {
+            if (is) LOG("listening (%s): play", browser && !car ? "browser" : "car");
+            else if (paused) LOG("game paused (pause menu / map): pause");
+            else if (away) LOG("home screen or another app in front: pause");
+            else LOG("nobody listening: pause");
+        }
+        usleep(250000);
     }
     return NULL;
 }
@@ -756,8 +851,16 @@ int radio_set_gta(int on, char *msg, size_t mlen) {
     gta = !!on;
     pthread_mutex_unlock(&mu);
     save_state();
-    if (!on) { snprintf(msg, mlen, "GTA VI off: GTA6-FM won't be started"); return 0; }
-    return gta_start(msg, mlen);
+    if (!on) { snprintf(msg, mlen, "GTA VI off: won't attach to the game"); return 0; }
+    // The fused build attaches to the game itself; the follower thread does it (and
+    // retries) as soon as this flag is on, so there is nothing to launch here.
+#ifdef YTR_PS5
+    if (gta_attach() == 0) snprintf(msg, mlen, "GTA VI found, station will be added");
+    else snprintf(msg, mlen, "GTA VI not running: will attach when it starts");
+#else
+    snprintf(msg, mlen, "host build: no game to attach to");
+#endif
+    return 0;
 }
 
 void radio_set_popups(int on) {
@@ -841,7 +944,8 @@ char *radio_now_json(void) {
     sb_add(&s, ",\"duration\":%d,\"elapsed\":%.1f,\"paused\":%s,\"user_paused\":%s,\"on_air\":%s,"
            "\"volume\":%d,\"popups\":%s,\"gta\":%s,\"car\":%s,\"game_front\":%s,\"index\":%d,\"count\":%d,\"buffered\":%.1f,\"list\":",
            have_now ? now.it.secs : 0, elapsed, paused ? "true" : "false", user_paused ? "true" : "false",
-           listening ? "true" : "false", volume, popups ? "true" : "false", gta ? "true" : "false", car_on ? "true" : "false", game_front ? "true" : "false", have_now ? now.qidx : -1, qn, (double)(wtot - rtot) / TRACK_RATE);
+           listening ? "true" : "false", volume, popups ? "true" : "false", gta ? "true" : "false", car_on ? "true" : "false",
+           game_front == 1 ? "true" : game_front == 0 ? "false" : "null", have_now ? now.qidx : -1, qn, (double)(wtot - rtot) / TRACK_RATE);
     sb_str(&s, list_name);
     sb_add(&s, ",\"error\":");
     sb_str(&s, last_error);
@@ -914,12 +1018,9 @@ static void *restore_thread(void *arg) {
     }
     if (f) fclose(f);
     char msg[200], link[160];
-#ifdef YTR_PS5
-    pthread_mutex_lock(&mu);
-    int want_gta = gta;
-    pthread_mutex_unlock(&mu);
-    if (want_gta) gta_start(msg, sizeof msg);
-#endif
+    // The fused build does not launch anything: the radio lives in this payload, and the
+    // follower thread attaches to GTA VI directly (see gta_attach). There is no
+    // second payload to launch any more.
     if (list[0]) {
         snprintf(link, sizeof link, "https://www.youtube.com/watch?v=%s&list=%s", video, list);
         if (!video[0]) snprintf(link, sizeof link, "https://www.youtube.com/playlist?list=%s", list);

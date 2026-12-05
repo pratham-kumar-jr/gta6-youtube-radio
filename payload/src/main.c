@@ -12,6 +12,7 @@
 #include "notify.h"
 #include "radio.h"
 #include "server.h"
+#include "svc.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -130,6 +131,12 @@ int main(int argc, char **argv) {
     radio_start(&o);
     LOG("stream:       http://%s:%d/ytm   (next: /next, previous: /prev, status: /status)", stream_host, port);
     LOG("PHONE REMOTE: http://%s:%d/  (same Wi-Fi)", ip, port);
+#ifdef YTR_PS5
+    // The fused build plays through the console itself: start the speaker service
+    // (injected into SceShellUI) before the radio can need it.
+    LOG("speaker service: %d bytes embedded", svc_size());
+    svc_start();
+#endif
     char msg[160];
     snprintf(msg, sizeof msg, L("YT Radio está en marcha\nMando en el móvil: http://%s:%d/",
                                 "YT Radio is on\nPhone remote: http://%s:%d/"), ip, port);

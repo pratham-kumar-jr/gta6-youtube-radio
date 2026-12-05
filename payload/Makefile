@@ -50,8 +50,27 @@ APP_SRC    := $(wildcard src/*.c)
 OBJS := $(patsubst $(TP)/%.c,$(OBJ)/tp/%.o,$(OPUS_SRC) $(BEARSSL_SRC) $(SHINE_SRC)) \
         $(OBJ)/tp/yyjson.o $(OBJ)/tp/qrcodegen.o $(patsubst src/%.c,$(OBJ)/app/%.o,$(APP_SRC))
 
+# The embedded speaker-service ELF (PS5 only): see the rules further down.
+ifeq ($(TARGET),ps5)
+  OBJS += build/ps5/svc_embed.o
+endif
+
 OPUS_CFLAGS := -DOPUS_BUILD -DVAR_ARRAYS -DHAVE_LRINTF -DHAVE_LRINT -I$(OPUS)/include -I$(OPUS)/celt -I$(OPUS)/silk -I$(OPUS)/silk/float -I$(OPUS)
 APP_CFLAGS  := $(WARN) -I$(BEARSSL)/inc -I$(OPUS)/include -I$(YYJSON)/src -I$(SHINE)/src/lib -I$(QRGEN) -I$(TP)/stb -I$(GEN) -Isrc
+
+# The GTA VI code caves are assembled from src/asm/*.asm, which also proves the port
+# against GTA6-FM's shipped blobs. Regenerated whenever a cave source or the address
+# map changes. Requires nasm (brew install nasm).
+ASM_SRC := $(wildcard src/asm/*.asm) $(wildcard src/asm/addrs.inc) src/asm/build_caves.sh
+src/caves_gen.h: $(ASM_SRC)
+	sh src/asm/build_caves.sh
+
+# Proves every game address we claim sits in a range VI-Patch reports as free, so the
+# fused payload coexists with a separately installed VI-Patch. Needs the VI-Patch
+# checkout; skips cleanly (and says so) when it is not there.
+.PHONY: coexist
+coexist:
+	@sh src/asm/check_coexist.sh
 
 .PHONY: all host ps5 send clean
 all: host
@@ -101,6 +120,24 @@ $(GEN)/tile_elf.h: build/ps5/ytradio-tile.elf
 $(GEN)/icon0_png.h: assets/icon0.png
 	@mkdir -p $(GEN)
 	cd assets && xxd -i icon0.png > ../$@
+
+# --- the speaker service, embedded in ytradio.elf -------------------------------
+# SceShellUI holds the console's audio-output budget that a payload does not have, so
+# the PCM our clock thread produces is played by a service injected into it. The service
+# ELF is built here and incbin'd (src/svc/svc_embed.S), the same way GTA6-FM did it.
+# NO_OVERLAY: the Mono overlay only drew the title in the wheel; the fused build writes
+# the station name through the game's own text object instead (see gta_game.c).
+SVC_ELF := build/ps5/radio_svc.elf
+
+$(SVC_ELF): src/svc/radio_svc.c src/svc/shellui_inject.c src/svc/shellui_inject.h src/svc/shellui_overlay.h
+	@mkdir -p build/ps5
+	$(PS5_PAYLOAD_SDK)/bin/prospero-clang -O2 -Wall -DNO_OVERLAY -Isrc/svc -o $@ \
+		src/svc/radio_svc.c src/svc/shellui_inject.c -lkernel_sys -lpthread
+
+# The service ELF is embedded with .incbin, so it must not be text-relocated; the
+# assembler rule records it as data in the payload's rodata.
+build/ps5/svc_embed.o: src/svc/svc_embed.S $(SVC_ELF)
+	$(PS5_PAYLOAD_SDK)/bin/prospero-clang -c -o $@ $<
 
 PS5_IP   ?=
 PS5_PORT ?= 9021
