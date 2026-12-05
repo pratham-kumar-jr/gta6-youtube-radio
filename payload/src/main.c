@@ -1,7 +1,7 @@
 // ytradio: YouTube Music as an MP3 radio stream for GTA6-FM, played by the PS5 itself (no computer).
 //
 // On the PS5 (ytradio.elf, sent to the ELF loader) it serves on port 8010:
-//   /ytm /next /prev   the stream (GTA6-FM stations: http://127.0.0.1:8010/ytm ...)
+//   /ytm /next /prev   the stream, and next/previous song
 //   /                  the phone remote (open http://<ps5-ip>:8010/ on a phone)
 //   /status            JSON
 // The same code builds for macOS/Linux (make host) to test it on a computer.
@@ -73,18 +73,17 @@ static void single_instance(void) {
 }
 
 static void usage(void) {
-    puts("usage: ytradio [--port 8010] [--data-dir DIR] [--ctl-port 9112] [--no-follow] [--stations]\n"
+    puts("usage: ytradio [--port 8010] [--data-dir DIR]\n"
          "  --no-follow  keep playing when GTA VI isn't playing our station\n"
-         "  --stations   print station lines for an external player and exit");
+         );
 }
 
 int main(int argc, char **argv) {
     log_udp("main");
     signal(SIGPIPE, SIG_IGN);
-    int port = 8010, stations = 0;
+    int port = 8010;
     radio_opts o = {0};
     o.follow = 1;
-    o.ctl_port = 9112;
 #ifdef YTR_PS5
     o.data_dir = "/data/gta6-yt-radio";
 #else
@@ -93,9 +92,7 @@ int main(int argc, char **argv) {
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--port") && i + 1 < argc) port = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--data-dir") && i + 1 < argc) o.data_dir = argv[++i];
-        else if (!strcmp(argv[i], "--ctl-port") && i + 1 < argc) o.ctl_port = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--no-follow")) o.follow = 0;
-        else if (!strcmp(argv[i], "--stations")) stations = 1;
         else { usage(); return strcmp(argv[i], "--help") && strcmp(argv[i], "-h") ? 2 : 0; }
     }
 
@@ -106,15 +103,6 @@ int main(int argc, char **argv) {
 #else
     const char *stream_host = ip;
 #endif
-    if (stations) {
-        printf("# YT Radio (ytradio). Stations are sorted by name; the first one is the default.\n"
-               "# On \"!1 YT Music\", R1 + D-pad Right = next song, R1 + D-pad Left = previous song.\n"
-               "!1 YT Music=http://%s:%d/ytm\n!2 YT Music next song=http://%s:%d/next\n"
-               "~ YT Music previous song=http://%s:%d/prev\n",
-               stream_host, port, stream_host, port, stream_host, port);
-        return 0;
-    }
-
     log_udp("mkdir");
     mkdir(o.data_dir, 0755);
     guard_dir(o.data_dir);

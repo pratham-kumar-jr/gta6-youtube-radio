@@ -138,13 +138,7 @@ static void api_cmd(int fd, const char *query) {
     else if (!strcmp(c, "vol") && has_v) radio_set_volume(n);
     else if (!strcmp(c, "popups") && has_v) radio_set_popups(n);
     else if (!strcmp(c, "gta") && has_v) { char m[200]; int rc = radio_set_gta(n, m, sizeof m); reply_msg(fd, rc == 0, m); return; }
-    else if (!strcmp(c, "station_next")) radio_ps5_cmd("next", NULL, 0);
-    else if (!strcmp(c, "station_prev")) radio_ps5_cmd("prev", NULL, 0);
-    else if (!strcmp(c, "radiovol") && has_v) {
-        char cmd[16];
-        snprintf(cmd, sizeof cmd, "vol %d", n < 0 ? 0 : n > 100 ? 100 : n);
-        radio_ps5_cmd(cmd, NULL, 0);
-    } else { reply_msg(fd, 0, "unknown command"); return; }
+    else { reply_msg(fd, 0, "unknown command"); return; }
     reply_msg(fd, 1, "");
 }
 

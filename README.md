@@ -45,7 +45,6 @@ point at.
 | Path | What it is |
 |---|---|
 | `payload/` | **The payload.** `ytradio.elf` — everything described above. See [`payload/README.md`](payload/README.md). |
-| `app/`, `ytm_radio.py`, `ytm-capture.swift` | The older Mac path, kept for reference: record the YouTube Music **desktop app** and stream MP3 to the console. The payload needs none of it. |
 
 Everything on `main` is the fused build. The earlier branches (`fuse-gta6fm`, and before that
 `payload-ps5-standalone`, which handed MP3 to a separately installed `gta6fm.elf`) are merged and deleted.
@@ -108,8 +107,6 @@ The last playlist, song and volume are remembered and resume after a restart.
 - **[VI-Patch](https://github.com/ZiZc3/VI-Patch)** — the GTA VI radio research, and the cave map the
   addresses here are chosen and checked against, so the two can be installed together. Also unlicensed; the
   same caveat applies.
-- **[pear-devs/pear-desktop](https://github.com/pear-devs/pear-desktop)** — the YouTube Music desktop app and
-  its API Server, used by the older Mac path.
 - **[ps5-payload-dev/sdk](https://github.com/ps5-payload-dev/sdk)**, **[FFmpeg](https://ffmpeg.org/)** / LAME.
 
 Not affiliated with Google, YouTube, Rockstar Games or Sony.

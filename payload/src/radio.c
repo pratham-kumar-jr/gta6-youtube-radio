@@ -692,30 +692,6 @@ static void *clock_thread(void *arg) {
     return NULL;
 }
 
-// ------------------------------------------------------------------ control + follower
-int radio_ps5_cmd(const char *cmd, char *reply, size_t rlen) {
-    char ip[16];
-    pthread_mutex_lock(&lmu);
-    snprintf(ip, sizeof ip, "%s", ps5_ip);
-    pthread_mutex_unlock(&lmu);
-    if (!ip[0]) return -1;
-    int s = socket(AF_INET, SOCK_DGRAM, 0);
-    if (s < 0) return -1;
-    struct sockaddr_in sa = {0};
-    sa.sin_family = AF_INET;
-    sa.sin_port = htons((uint16_t)g_opt.ctl_port);
-    sa.sin_addr.s_addr = inet_addr(ip);
-    int rc = sendto(s, cmd, strlen(cmd), 0, (struct sockaddr *)&sa, sizeof sa) < 0 ? -1 : 0;
-    if (!rc && reply) {
-        struct timeval tv = {0, 600000};
-        setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
-        ssize_t n = recv(s, reply, rlen - 1, 0);
-        if (n < 0) rc = -1;
-        else reply[n] = 0;
-    }
-    close(s);
-    return rc;
-}
 
 #ifdef YTR_PS5
 // Which app has focus. The signature is undocumented; the buffer is the 1st argument and its first

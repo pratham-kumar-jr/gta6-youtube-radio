@@ -8,7 +8,6 @@
 typedef struct {
     const char *data_dir;              // state.txt is kept here
     int follow;                        // play only while GTA6-FM is playing our station
-    int ctl_port;                      // GTA6-FM's UDP control port (9112)
     int port;                          // our HTTP port (pop-ups fetch the cover from it)
 } radio_opts;
 
@@ -27,8 +26,6 @@ unsigned char *radio_cover(size_t *len);
 // Load: a YouTube link (playlist or song), or a song id to play now followed by a mix of it.
 int radio_load_link(const char *link, char *msg, size_t mlen);
 int radio_play_song(const char *video_id, char *msg, size_t mlen);
-// A GTA6-FM command over UDP ("next", "prev", "vol N", "status"); the reply (status) goes to reply.
-int radio_ps5_cmd(const char *cmd, char *reply, size_t rlen);
 
 // JSON for the remote (malloc'd)
 char *radio_now_json(void);

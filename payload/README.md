@@ -26,8 +26,7 @@ The audio never becomes an MP3 and never goes through a socket to a second playe
 handed to the speaker service that this payload injects into `SceShellUI` (the only process with the console's
 audio-output budget). GTA VI is patched directly, so the station appears in the wheel with a live song title.
 
-This is a different approach from the rest of this repo (`ytm_radio.py`, which records the YouTube Music
-**app** running on a Mac). This payload needs no Mac at all: the PS5 talks to YouTube directly.
+No computer is involved at any point: the PS5 talks to YouTube directly.
 
 ## Status
 
